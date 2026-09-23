@@ -1016,17 +1016,9 @@ typedef struct drmu_fb_s {
     drmu_rect_t active;     // Area that was asked for inside the buffer; pixels
     drmu_rect_t crop;       // Cropping inside that; fractional pels (16.16, 16.16)
 
-    struct {
-        int fd;
+    drmu_buf_t * dbufs[4];  // Buffer objects
 
-        drmu_bo_t * bo;
-
-        void * map_ptr;
-        size_t map_size;
-        size_t map_pitch;
-    } objects[4];
-
-    int8_t layer_obj[4];
+    int8_t layer_obj[4];    // Index into dbufs per layer
 
     unsigned int orientation;  // Orientation of FB i.e. inverse of rot to 0
     drmu_color_encoding_t color_encoding; // Assumed to be constant strings that don't need freeing
@@ -1109,14 +1101,8 @@ drmu_fb_int_free(drmu_fb_t * const dfb)
     if (dfb->fb.fb_id != 0)
         drmu_ioctl(du, DRM_IOCTL_MODE_RMFB, &dfb->fb.fb_id);
 
-    for (i = 0; i != 4; ++i) {
-        if (dfb->objects[i].map_ptr != NULL)
-            munmap(dfb->objects[i].map_ptr, dfb->objects[i].map_size);
-        drmu_bo_unref(&dfb->objects[i].bo);
-        if (dfb->objects[i].fd != -1)
-            close(dfb->objects[i].fd);
-    }
-
+    for (i = 0; i != 4; ++i)
+        drmu_buf_unref(dfb->dbufs + i);
 
     // Call on_delete last so we have stopped using anything that might be
     // freed by it
@@ -1204,13 +1190,16 @@ void *
 drmu_fb_data(const drmu_fb_t *const dfb, const unsigned int layer)
 {
     int obj_idx;
+    uint8_t * ptr;
+
     if (layer >= 4)
         return NULL;
     obj_idx = dfb->layer_obj[layer];
     if (obj_idx < 0)
         return NULL;
-    return (dfb->objects[obj_idx].map_ptr == NULL) ? NULL :
-        (uint8_t * )dfb->objects[obj_idx].map_ptr + dfb->fb.offsets[layer];
+
+    ptr = drmu_buf_mmap(dfb->dbufs[obj_idx]);
+    return (ptr == NULL) ? NULL : ptr + dfb->fb.offsets[layer];
 }
 
 drmu_bo_t *
@@ -1222,7 +1211,7 @@ drmu_fb_bo(const drmu_fb_t * const dfb, const unsigned int layer)
     obj_idx = dfb->layer_obj[layer];
     if (obj_idx < 0)
         return NULL;
-    return dfb->objects[obj_idx].bo;
+    return drmu_buf_bo(dfb->dbufs[obj_idx]);
 }
 
 uint32_t
@@ -1329,30 +1318,36 @@ drmu_fb_int_on_delete_set(drmu_fb_t *const dfb, drmu_fb_on_delete_fn fn, void * 
 }
 
 void
+drmu_fb_int_buf_set(drmu_fb_t *const dfb, const unsigned int obj_idx, struct drmu_buf_s * const dbuf)
+{
+    drmu_buf_unref(&dfb->dbufs[obj_idx]);
+    dfb->dbufs[obj_idx] = dbuf;
+}
+
+void
 drmu_fb_int_bo_set(drmu_fb_t *const dfb, const unsigned int obj_idx, drmu_bo_t * const bo)
 {
-    dfb->objects[obj_idx].bo = bo;
+    drmu_buf_bo_set(dfb->dbufs[obj_idx], bo);
 }
 
 void
 drmu_fb_int_fd_set(drmu_fb_t *const dfb, const unsigned int obj_idx, const int fd)
 {
-    dfb->objects[obj_idx].fd = fd;
+    drmu_buf_fd_set(dfb->dbufs[obj_idx], fd);
 }
 
 void
 drmu_fb_int_mmap_set(drmu_fb_t *const dfb, const unsigned int obj_idx, void * const buf, const size_t size, const size_t pitch)
 {
-    dfb->objects[obj_idx].map_ptr = buf;
-    dfb->objects[obj_idx].map_size = size;
-    dfb->objects[obj_idx].map_pitch = pitch;
+    (void)pitch;
+    drmu_buf_mmap_set(dfb->dbufs[obj_idx], buf, size);
 }
 
 void
 drmu_fb_int_layer_mod_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset, uint64_t modifier)
 {
     dfb->layer_obj[i] = obj_idx;
-    dfb->fb.handles[i] = drmu_bo_handle(dfb->objects[obj_idx].bo);
+    dfb->fb.handles[i] = drmu_bo_handle(drmu_buf_bo(dfb->dbufs[obj_idx]));
     dfb->fb.pitches[i] = pitch;
     dfb->fb.offsets[i] = offset;
     // We should be able to have "invalid" modifiers and not set the flag
@@ -1449,12 +1444,20 @@ drmu_fb_int_alloc(drmu_env_t * const du)
 
     dfb->du = du;
     dfb->chroma_siting = DRMU_CHROMA_SITING_UNSPECIFIED;
-    for (unsigned int i = 0; i != 4; ++i)
-        dfb->objects[i].fd = -1;
+
     for (unsigned int i = 0; i != 4; ++i)
         dfb->layer_obj[i] = -1;
     dfb->fence_fd = -1;
+
+    for (unsigned int i = 0; i != 4; ++i)
+        if ((dfb->dbufs[i] = drmu_buf_new_fake()) == NULL)
+            goto fail;
+
     return dfb;
+
+fail:
+    drmu_fb_int_free(dfb);
+    return NULL;
 }
 
 // Bits per pixel on plane 0
@@ -1480,18 +1483,12 @@ static int
 fb_sync(drmu_fb_t * const dfb, unsigned int flags)
 {
     unsigned int i;
+    int rv;
+
     for (i = 0; i != 4; ++i) {
-        if (dfb->objects[i].fd != -1 && dfb->objects[i].map_ptr != NULL) {
-            struct dma_buf_sync sync = {
-                .flags = flags
-            };
-            while (ioctl(dfb->objects[i].fd, DMA_BUF_IOCTL_SYNC, &sync) == -1) {
-                const int err = errno;
-                if (errno == EINTR)
-                    continue;
-                drmu_debug(dfb->du, "%s: ioctl failed: flags=%#x\n", __func__, flags);
-                return -err;
-            }
+        if ((rv = drmu_buf_sync(dfb->dbufs[i], flags)) != 0) {
+            drmu_debug(dfb->du, "%s: buf sync failed: flags=%#x\n", __func__, flags);
+            return rv;
         }
     }
     return 0;
@@ -1604,26 +1601,390 @@ atomic_fb_add_out_fence(drmu_atomic_t * const da, const uint32_t obj_id, const u
     return rv;
 }
 
+// Number of rows in plane n of a frame of height h
+static inline unsigned int
+fb_plane_rows(const drmu_fmt_info_t * const f, const unsigned int n, const unsigned int h)
+{
+    const unsigned int hdiv = drmu_fmt_info_hdiv(f, n);
+    return (h + hdiv - 1) / hdiv;
+}
+
 // For allocation purposes given fb_pixel bits how tall
 // does the frame have to be to fit all planes if constant width
+// Each plane has its row count rounded up and a pitch of the plane 0 pitch
+// divided by its wdiv so the planes may sum to a fractional number of
+// plane 0 rows - round the total up.
 static unsigned int
 fb_total_height(const drmu_fb_t * const dfb, const unsigned int h)
 {
     unsigned int i;
     const drmu_fmt_info_t *const f = dfb->fmt_info;
-    unsigned int t = 0;
-    unsigned int h0 = h * drmu_fmt_info_wdiv(f, 0);
     const unsigned int c = drmu_fmt_info_plane_count(f);
+    const unsigned int wdiv0 = drmu_fmt_info_wdiv(f, 0);
+    unsigned int k = 1;   // Common denominator
+    unsigned int t = 0;   // Total in units of 1/k rows
 
     for (i = 0; i != c; ++i)
-        t += h0 / (drmu_fmt_info_hdiv(f, i) * drmu_fmt_info_wdiv(f, i));
+        k *= drmu_fmt_info_wdiv(f, i);
 
-    return t;
+    for (i = 0; i != c; ++i)
+        t += fb_plane_rows(f, i, h) * wdiv0 * (k / drmu_fmt_info_wdiv(f, i));
+
+    return (t + k - 1) / k;
+}
+
+// A container for all the sorts of backing buffer
+
+struct drmu_benv_s {
+    bool is_static;
+    atomic_int ref_count;
+
+    const drmu_fb_alloc_fns_t * fns;
+    void * fn_v;
+};
+
+static void
+benv_free(drmu_benv_t * benv)
+{
+    benv->fns->env_free(benv->fn_v);
+    free(benv);
+}
+
+void
+drmu_benv_unref(drmu_benv_t ** const ppBenv)
+{
+    drmu_benv_t * const benv = *ppBenv;
+
+    if (benv == NULL)
+        return;
+    *ppBenv = NULL;
+
+    if (benv->is_static || atomic_fetch_sub(&benv->ref_count, 1) != 0)
+        return;
+
+    benv_free(benv);
+}
+
+drmu_benv_t *
+drmu_benv_ref(drmu_benv_t * const benv)
+{
+    if (benv == NULL)
+        return NULL;
+
+    if (!benv->is_static)
+        atomic_fetch_add(&benv->ref_count, 1);
+    return benv;
+}
+
+drmu_benv_t *
+drmu_benv_new(drmu_env_t * const du, const drmu_fb_alloc_fns_t * const fns, void * const fn_v)
+{
+    drmu_benv_t * benv = calloc(1, sizeof(*benv));
+    (void)du;
+
+    if (benv == NULL)
+        return NULL;
+
+    atomic_init(&benv->ref_count, 0);
+    benv->fns = fns;
+    benv->fn_v = fn_v;
+
+    return benv;
+}
+
+
+void *
+drmu_benv_alloc_buf_none(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
+                         unsigned int * pPitch, size_t * pSize)
+{
+    (void)env;
+    (void)bpp;
+    (void)pWidth;
+    (void)pHeight;
+    (void)pPitch;
+    (void)pSize;
+    return NULL;
+}
+
+void *
+drmu_benv_buf_mmap_none(void * buf, size_t size)
+{
+    (void)buf;
+    (void)size;
+    return NULL;
+}
+
+drmu_bo_t *
+drmu_benv_buf_bo_none(void * buf)
+{
+    (void)buf;
+    return NULL;
+}
+
+int
+drmu_benv_buf_fd_none(void * buf)
+{
+    (void)buf;
+    return -1;
+}
+
+int drmu_benv_sync_none(void * buf, int fd, void * map, size_t size, unsigned int flags)
+{
+    (void)buf;
+    (void)fd;
+    (void)map;
+    (void)size;
+    (void)flags;
+    return 0;
+}
+
+int drmu_benv_sync_fd(void * buf, int fd, void * map, size_t size, unsigned int flags)
+{
+    struct dma_buf_sync sync = {
+        .flags = flags
+    };
+
+    (void)buf;
+    (void)size;
+
+    if (fd == -1 || map == NULL)
+        return 0;
+
+    while (ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) == -1)
+        if (errno != EINTR)
+            return -errno;
+
+    return 0;
+}
+
+void
+drmu_benv_rel_mmap_unmap(void * buf, void * map, size_t size)
+{
+    (void)buf;
+    munmap(map, size);
+}
+
+void
+drmu_benv_rel_bo_nop(void * buf, drmu_bo_t * bo)
+{
+    (void)buf;
+    (void)bo;
+}
+
+void
+drmu_benv_rel_bo_unref(void * buf, drmu_bo_t * bo)
+{
+    (void)buf;
+    drmu_bo_unref(&bo);
+}
+
+void
+drmu_benv_rel_fd_nop(void * buf, int fd)
+{
+    (void)buf;
+    (void)fd;
+}
+
+void
+drmu_benv_rel_fd_close(void * buf, int fd)
+{
+    (void)buf;
+    close(fd);
+}
+
+void
+drmu_benv_buf_free_none(void * v)
+{
+    (void)v;
+}
+
+void
+drmu_benv_env_free_none(void * v)
+{
+    (void)v;
+}
+
+static const drmu_fb_alloc_fns_t benv_fake_fns = {
+    .alloc_buf = drmu_benv_alloc_buf_none,
+    .buf_mmap  = drmu_benv_buf_mmap_none,
+    .buf_bo    = drmu_benv_buf_bo_none,
+    .buf_fd    = drmu_benv_buf_fd_none,
+
+    .sync      = drmu_benv_sync_fd,
+
+    .rel_mmap  = drmu_benv_rel_mmap_unmap,
+    .rel_bo    = drmu_benv_rel_bo_unref,
+    .rel_fd    = drmu_benv_rel_fd_close,
+
+    .buf_free  = drmu_benv_buf_free_none,
+    .env_free  = drmu_benv_env_free_none,
+};
+
+static const drmu_benv_t benv_fake_env = {
+    .is_static = true,
+    .fns = &benv_fake_fns,
+};
+
+// Need to cast away const so we can use this, but it should never actually
+// get changed
+static drmu_benv_t * const benv_fake = (drmu_benv_t *)&benv_fake_env;
+
+struct drmu_buf_s {
+    atomic_int ref_count;
+
+    drmu_benv_t * benv;
+    void * abuf;
+
+    int fd;
+    drmu_bo_t * bo;
+    void * map;
+    size_t size;
+    size_t pitch;
+};
+
+static void
+dbuf_free(drmu_buf_t * dbuf)
+{
+    drmu_buf_mmap_set(dbuf, NULL, 0);
+    drmu_buf_fd_set(dbuf, -1);
+    drmu_buf_bo_set(dbuf, NULL);
+
+    if (dbuf->abuf != NULL)
+        dbuf->benv->fns->buf_free(dbuf->abuf);
+
+    drmu_benv_unref(&dbuf->benv);
+    free(dbuf);
+}
+
+drmu_buf_t *
+drmu_buf_new_fake(void)
+{
+    drmu_buf_t * const dbuf = calloc(1, sizeof(*dbuf));
+
+    if (dbuf == NULL)
+        return NULL;
+
+    atomic_init(&dbuf->ref_count, 0);
+    dbuf->fd = -1;
+    dbuf->benv = benv_fake;
+    return dbuf;
+}
+
+drmu_buf_t *
+drmu_buf_new(drmu_benv_t * const benv,
+             unsigned int bpp, unsigned int * pWidth, unsigned int * pHeight,
+             unsigned int * pPitch)
+{
+    drmu_buf_t * const dbuf = drmu_buf_new_fake();
+
+    if (dbuf == NULL)
+        return NULL;
+
+    dbuf->benv = drmu_benv_ref(benv);
+    if ((dbuf->abuf = benv->fns->alloc_buf(benv->fn_v, bpp, pWidth, pHeight, pPitch, &dbuf->size)) == NULL)
+        goto fail;
+
+    return dbuf;
+
+fail:
+    dbuf_free(dbuf);
+    return NULL;
+}
+
+void
+drmu_buf_unref(drmu_buf_t ** ppDbuf)
+{
+    drmu_buf_t * const dbuf = *ppDbuf;
+
+    if (dbuf == NULL)
+        return;
+    *ppDbuf = NULL;
+
+    if (atomic_fetch_sub(&dbuf->ref_count, 1) != 0)
+        return;
+
+    dbuf_free(dbuf);
+}
+
+drmu_bo_t *
+drmu_buf_bo(drmu_buf_t * const dbuf)
+{
+    if (dbuf == NULL)
+        return NULL;
+
+    if (dbuf->bo == NULL)
+        dbuf->bo = dbuf->benv->fns->buf_bo(dbuf->abuf);
+    return dbuf->bo;
+}
+
+void
+drmu_buf_bo_set(drmu_buf_t * const dbuf, drmu_bo_t * const bo)
+{
+    if (dbuf->bo != NULL)
+        dbuf->benv->fns->rel_bo(dbuf->abuf, dbuf->bo);
+
+    dbuf->bo = bo;
+}
+
+int
+drmu_buf_fd(drmu_buf_t * const dbuf)
+{
+    if (dbuf == NULL)
+        return -1;
+
+    if (dbuf->fd == -1)
+        dbuf->fd = dbuf->benv->fns->buf_fd(dbuf->abuf);
+    return dbuf->fd;
+}
+
+void
+drmu_buf_fd_set(drmu_buf_t * const dbuf, const int fd)
+{
+    if (dbuf->fd != -1)
+        dbuf->benv->fns->rel_fd(dbuf->abuf, dbuf->fd);
+
+    dbuf->fd = fd;
+}
+
+void *
+drmu_buf_mmap(drmu_buf_t * const dbuf)
+{
+    if (dbuf == NULL)
+        return NULL;
+
+    if (dbuf->map == NULL)
+        dbuf->map = dbuf->benv->fns->buf_mmap(dbuf->abuf, dbuf->size);
+    return dbuf->map;
+}
+
+size_t
+drmu_buf_size(const drmu_buf_t * const dbuf)
+{
+    return dbuf->size;
+}
+
+void
+drmu_buf_mmap_set(drmu_buf_t * const dbuf, void * const map, const size_t size)
+{
+    if (dbuf->map != NULL)
+        dbuf->benv->fns->rel_mmap(dbuf->abuf, dbuf->map, dbuf->size);
+    dbuf->map = map;
+    dbuf->size = size;
+}
+
+int
+drmu_buf_sync(drmu_buf_t * const dbuf, const unsigned int flags)
+{
+    if (dbuf == NULL)
+        return 0;
+
+    return dbuf->benv->fns->sync(dbuf->abuf, dbuf->fd, dbuf->map, dbuf->size, flags);
 }
 
 drmu_fb_t *
-drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
-                     const uint32_t format, const uint64_t mod, const bool multi)
+drmu_fb_new_alloc_multi(drmu_env_t * const du, drmu_benv_t * const benv,
+                        uint32_t w, uint32_t h,
+                        const uint32_t format, const uint64_t mod, const unsigned flags)
 {
     drmu_fb_t * const dfb = drmu_fb_int_alloc(du);
     uint32_t bpp;
@@ -1632,6 +1993,7 @@ drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
     unsigned int plane_count;
     const drmu_fmt_info_t * f;
     const bool is_sand = (mod == DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(0));
+    const bool multi = (flags & DRMU_FB_ALLOC_FLAG_MULTI) != 0;
 
     if (dfb == NULL) {
         drmu_err(du, "%s: Alloc failure", __func__);
@@ -1663,46 +2025,39 @@ drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
     for (unsigned int i = 0; i != plane_count; ++i) {
         const unsigned int wdiv = drmu_fmt_info_wdiv(f, i);
         const unsigned int hdiv = drmu_fmt_info_hdiv(f, i);
-        drmu_bo_t * bo;
-        void * map_ptr;
-
-        struct drm_mode_create_dumb dumb = {
-            .bpp = bpp,
-        };
+        drmu_buf_t * dbuf;
+        unsigned int bw;
+        unsigned int bh;
+        unsigned int bpitch = 0;
 
         if (!multi) {
-            dumb.height = fb_total_height(dfb, (h + 1) & ~1);
-            dumb.width = ((w2 + 31) & ~31) / wdiv;
+            bh = fb_total_height(dfb, (h + 1) & ~1);
+            bw = ((w2 + 31) & ~31) / wdiv;
         }
         else {
-            dumb.height = (h + hdiv - 1) / hdiv;
-            dumb.width = (w2 + wdiv - 1) / wdiv;
+            bh = (h + hdiv - 1) / hdiv;
+            bw = (w2 + wdiv - 1) / wdiv;
         }
 
-        if ((bo = drmu_bo_new_dumb(du, &dumb)) == NULL)
+        if ((dbuf = drmu_buf_new(benv, bpp, &bw, &bh, &bpitch)) == NULL)
             goto fail;
-        drmu_fb_int_bo_set(dfb, i, bo);
-
-        if ((map_ptr = drmu_bo_mmap(bo, (size_t)dumb.size,
-                               PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE)) == NULL)
-            goto fail;
-        drmu_fb_int_mmap_set(dfb, i, map_ptr, (size_t)dumb.size, dumb.pitch);
+        drmu_fb_int_buf_set(dfb, i, dbuf);
 
         if (multi && is_sand) {
             // Modern sand is only a little better than legacy sand
-            drmu_fb_int_layer_mod_set(dfb, i, i, dumb.height, 0, mod);
+            drmu_fb_int_layer_mod_set(dfb, i, i, bh, 0, mod);
         }
         else if (multi) {
-            drmu_fb_int_layer_mod_set(dfb, i, i, dumb.pitch, 0, mod);
+            drmu_fb_int_layer_mod_set(dfb, i, i, bpitch, 0, mod);
         }
         else if (is_sand) {
             // Cope with the joy that is legacy sand
             const uint64_t sand1_mod = DRM_FORMAT_MOD_BROADCOM_SAND128_COL_HEIGHT(h * 3/2);
-            drmu_fb_int_layer_mod_set(dfb, 0, 0, dumb.pitch, 0, sand1_mod);
-            drmu_fb_int_layer_mod_set(dfb, 1, 0, dumb.pitch, h * 128, sand1_mod);
+            drmu_fb_int_layer_mod_set(dfb, 0, 0, bpitch, 0, sand1_mod);
+            drmu_fb_int_layer_mod_set(dfb, 1, 0, bpitch, h * 128, sand1_mod);
         }
         else {
-            const uint32_t pitch0 = dumb.pitch * wdiv;
+            const uint32_t pitch0 = bpitch * wdiv;
             const unsigned int c = drmu_fmt_info_plane_count(f);
             uint32_t t = 0;
 
@@ -1710,7 +2065,7 @@ drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
             for (unsigned int layer = 0; layer != c; ++layer) {
                 const unsigned int wdiv2 = drmu_fmt_info_wdiv(f, layer);
                 drmu_fb_int_layer_mod_set(dfb, layer, 0, pitch0 / wdiv2, t, mod);
-                t += (pitch0 * h) / (drmu_fmt_info_hdiv(f, layer) * wdiv2);
+                t += (pitch0 / wdiv2) * fb_plane_rows(f, layer, h);
             }
         }
     }
@@ -1725,6 +2080,108 @@ drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
 fail:
     drmu_fb_int_free(dfb);
     return NULL;
+}
+
+typedef struct fb_alloc_bo_env_s {
+    drmu_env_t * du;
+} fb_alloc_bo_env_t;
+
+typedef struct fb_alloc_bo_buf_s {
+    drmu_bo_t * bo;
+} fb_alloc_bo_buf_t;
+
+static void *
+fb_alloc_bo_alloc_buf(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
+                     unsigned int * pPitch, size_t * pSize)
+{
+    drmu_env_t * du = env;
+    fb_alloc_bo_buf_t * const abuf = calloc(1, sizeof(*abuf));
+    struct drm_mode_create_dumb dumb = {
+        .bpp    = bpp,
+        .width  = *pWidth,
+        .height = *pHeight
+    };
+
+    if (abuf == NULL)
+        goto fail;
+
+    if ((abuf->bo = drmu_bo_new_dumb(du, &dumb)) == NULL)
+        goto fail;
+
+    *pWidth  = dumb.width;
+    *pHeight = dumb.height;
+    *pPitch  = dumb.pitch;
+    *pSize   = dumb.size;
+    return abuf;
+
+fail:
+    *pWidth = 0;
+    *pHeight = 0;
+    *pPitch = 0;
+    *pSize = 0;
+    free(abuf);
+    return NULL;
+}
+
+static void *
+fb_alloc_bo_buf_mmap(void * v, size_t size)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    return drmu_bo_mmap(abuf->bo, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE);
+}
+
+static drmu_bo_t *
+fb_alloc_bo_buf_bo(void * v)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    return abuf->bo;
+}
+
+static int
+fb_alloc_bo_buf_fd(void * v)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    return drmu_bo_export_fd(abuf->bo, 0);
+}
+
+static void
+fb_alloc_bo_buf_free(void * v)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    drmu_bo_unref(&abuf->bo);
+    free(abuf);
+}
+
+static const drmu_fb_alloc_fns_t fb_alloc_bo_fns = {
+    .alloc_buf = fb_alloc_bo_alloc_buf,
+    .buf_mmap  = fb_alloc_bo_buf_mmap,
+    .buf_bo    = fb_alloc_bo_buf_bo,
+    .buf_fd    = fb_alloc_bo_buf_fd,
+    .sync      = drmu_benv_sync_none,  // BO always coherent
+    .rel_mmap  = drmu_benv_rel_mmap_unmap,
+    .rel_bo    = drmu_benv_rel_bo_nop,
+    .rel_fd    = drmu_benv_rel_fd_close,
+    .buf_free  = fb_alloc_bo_buf_free,
+    .env_free  = drmu_benv_env_free_none,
+};
+
+drmu_fb_t *
+drmu_fb_new_dumb_multi(drmu_env_t * const du, uint32_t w, uint32_t h,
+                       const uint32_t format, const uint64_t mod, const bool multi)
+{
+    unsigned int flags = multi ? DRMU_FB_ALLOC_FLAG_MULTI : 0;
+    drmu_benv_t * benv = drmu_benv_new(du, &fb_alloc_bo_fns, du);
+    drmu_fb_t * fb = NULL;
+
+    if (benv != NULL)
+        fb = drmu_fb_new_alloc_multi(du, benv, w, h, format, mod, flags);
+
+    drmu_benv_unref(&benv);
+    return fb;
 }
 
 drmu_fb_t *

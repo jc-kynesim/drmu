@@ -54,6 +54,8 @@ typedef struct drmu_env_s drmu_env_t;
 struct drm_log_env_s;
 typedef struct drmu_log_env_s drmu_log_env_t;
 
+struct drmu_buf_s;
+
 // HDR enums is copied from linux include/linux/hdmi.h (strangely not part of uapi)
 enum hdmi_metadata_type
 {
@@ -256,6 +258,7 @@ static inline bool drmu_broadcast_rgb_is_set(const drmu_broadcast_rgb_t x) {retu
 void drmu_fb_color_set(drmu_fb_t *const dfb, const drmu_color_encoding_t enc, const drmu_color_range_t range, const drmu_colorspace_t space);
 void drmu_fb_chroma_siting_set(drmu_fb_t *const dfb, const drmu_chroma_siting_t siting);
 void drmu_fb_int_on_delete_set(drmu_fb_t *const dfb, drmu_fb_on_delete_fn fn, void * v);
+void drmu_fb_int_buf_set(drmu_fb_t *const dfb, const unsigned int obj_idx, struct drmu_buf_s * const dbuf);
 void drmu_fb_int_bo_set(drmu_fb_t *const dfb, const unsigned int obj_idx, drmu_bo_t * const bo);
 void drmu_fb_int_layer_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset);
 void drmu_fb_int_layer_mod_set(drmu_fb_t *const dfb, unsigned int i, unsigned int obj_idx, uint32_t pitch, uint32_t offset, uint64_t modifier);
@@ -307,6 +310,96 @@ int drmu_fb_out_fence_wait(drmu_fb_t * const fb, const int timeout_ms);
 
 // Take the fence fd. Resets fb fence fd. User is now responsible for closing it.
 int drmu_fb_out_fence_take_fd(drmu_fb_t * const fb);
+
+// --------------------------------------------------------
+
+struct drmu_buf_s;
+struct drmu_benv_s;
+
+typedef struct drmu_buf_s drmu_buf_t;
+typedef struct drmu_benv_s drmu_benv_t;
+
+typedef struct drmu_fb_alloc_fns_s {
+    // env      allocation env
+    // bpp      bits per pixel (multiple of 8)
+    // pWidth   pointer to width, may be updated if rounding required for some reason
+    // pHeight  pointer to height, may be updated if rounding required for some reason
+    // pSize    set to total size
+    //
+    // Returns buffer env
+    void * (* alloc_buf)(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
+                         unsigned int * pPitch, size_t * pSize);
+
+    // Called once
+    void * (* buf_mmap)(void * buf, size_t size);
+    drmu_bo_t * (* buf_bo)(void * buf);
+    int (* buf_fd)(void * buf);
+
+    int (* sync)(void * buf, int fd, void * map, size_t size, unsigned int flags);
+
+    // Called before buf_free to match the buf_xxx calls (NIF (null) is OK)
+    void (* rel_mmap)(void * buf, void * map, size_t size);
+    void (* rel_bo)(void * buf, drmu_bo_t * bo);
+    void (* rel_fd)(void * buf, int fd);
+
+    void (* buf_free)(void * v);
+
+    void (* env_free)(void * v);
+} drmu_fb_alloc_fns_t;
+
+// Trivial function bodies
+void * drmu_benv_alloc_buf_none(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
+                                unsigned int * pPitch, size_t * pSize);
+void * drmu_benv_buf_mmap_none(void * buf, size_t size);
+drmu_bo_t * drmu_benv_buf_bo_none(void * buf);
+int drmu_benv_buf_fd_none(void * buf);
+int drmu_benv_sync_none(void * buf, int fd, void * map, size_t size, unsigned int flags);
+int drmu_benv_sync_fd(void * buf, int fd, void * map, size_t size, unsigned int flags);
+void drmu_benv_rel_mmap_unmap(void * buf, void * map, size_t size);
+void drmu_benv_rel_bo_nop(void * buf, drmu_bo_t * bo);
+void drmu_benv_rel_bo_unref(void * buf, drmu_bo_t * bo);
+void drmu_benv_rel_fd_nop(void * buf, int fd);
+void drmu_benv_rel_fd_close(void * buf, int fd);
+void drmu_benv_buf_free_none(void * v);
+void drmu_benv_env_free_none(void * v);
+
+void drmu_benv_unref(drmu_benv_t ** const ppBenv);
+drmu_benv_t * drmu_benv_ref(drmu_benv_t * const benv);
+drmu_benv_t * drmu_benv_new(drmu_env_t * const du, const drmu_fb_alloc_fns_t * const fns, void * const fn_v);
+
+// Simple buf without allocator
+drmu_buf_t * drmu_buf_new_fake(void);
+
+drmu_buf_t * drmu_buf_new(drmu_benv_t * const benv, unsigned int bpp,
+                          unsigned int * pWidth, unsigned int * pHeight,
+                          unsigned int * pPitch);
+void drmu_buf_unref(drmu_buf_t ** ppDbuf);
+
+drmu_bo_t * drmu_buf_bo(drmu_buf_t * const dbuf);
+int drmu_buf_fd(drmu_buf_t * const dbuf);
+void * drmu_buf_mmap(drmu_buf_t * const dbuf);
+size_t drmu_buf_size(const drmu_buf_t * const dbuf);
+
+// For all set operations, the buf release op is called on the previous value
+// and the new value is stored. No extra refs are taken as it is unknown what
+// the buffer rel op does. It is up to the caller to manage correct ref
+// counting
+void drmu_buf_bo_set(drmu_buf_t * const dbuf, drmu_bo_t * const bo);
+void drmu_buf_fd_set(drmu_buf_t * const dbuf, const int fd);
+void drmu_buf_mmap_set(drmu_buf_t * const dbuf, void * const map, const size_t size);
+
+int drmu_buf_sync(drmu_buf_t * const dbuf, const unsigned int flags);
+
+// Allocate planes in multiple buffers each with a zero offset. (Otherwise all
+// planes are allocated in a single object with offsets to each plane)
+#define DRMU_FB_ALLOC_FLAG_MULTI  1
+
+drmu_fb_t * drmu_fb_new_alloc_multi(drmu_env_t * const du, drmu_benv_t * const benv,
+                                    uint32_t w, uint32_t h,
+                                    const uint32_t format, const uint64_t mod, const unsigned flags);
+
+// ---------------------------------------------------------
+
 
 // Object Id
 
