@@ -676,8 +676,47 @@ list_fmts(drmu_env_t * const du)
 
 }
 
+#ifndef DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP
+#define DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP	0x15
+#endif
+
+static const char *
+cap_to_name(const uint64_t cap)
+{
+    unsigned int i;
+
+    static const struct {
+        uint64_t cap;
+        const char * name;
+    } a[] = {
+        {DRM_CAP_DUMB_BUFFER, "DUMB_BUFFER"},
+        {DRM_CAP_VBLANK_HIGH_CRTC, "VBLANK_HIGH_CRTC"},
+        {DRM_CAP_DUMB_PREFERRED_DEPTH, "DUMB_PREFERRED_DEPTH"},
+        {DRM_CAP_DUMB_PREFER_SHADOW, "DUMB_PREFER_SHADOW"},
+        {DRM_CAP_PRIME, "PRIME"},
+        {DRM_CAP_TIMESTAMP_MONOTONIC, "TIMESTAMP_MONOTONIC"},
+        {DRM_CAP_ASYNC_PAGE_FLIP, "ASYNC_PAGE_FLIP"},
+        {DRM_CAP_CURSOR_WIDTH, "CURSOR_WIDTH"},
+        {DRM_CAP_CURSOR_HEIGHT, "CURSOR_HEIGHT"},
+        {DRM_CAP_ADDFB2_MODIFIERS, "ADDFB2_MODIFIERS"},
+        {DRM_CAP_PAGE_FLIP_TARGET, "PAGE_FLIP_TARGET"},
+        {DRM_CAP_CRTC_IN_VBLANK_EVENT, "CRTC_IN_VBLANK_EVENT"},
+        {DRM_CAP_SYNCOBJ, "SYNCOBJ"},
+        {DRM_CAP_SYNCOBJ_TIMELINE, "SYNCOBJ_TIMELINE"},
+        {DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP, "ATOMIC_ASYNC_PAGE_FLIP"},
+        {0, "????"}
+    };
+
+    for (i = 0; a[i].cap != cap && a[i].cap != 0; ++i)
+        /* Loop */;
+    return a[i].name;
+}
+
+#define CONNSCAN_CONNS 1
+#define CONNSCAN_CAPS  2
+
 static void
-list_conns()
+list_cardinfo(const unsigned int flags)
 {
     drmu_scan_t * dscan;
     const char * path;
@@ -706,22 +745,51 @@ list_conns()
                drmu_env_ver_major(du), drmu_env_ver_minor(du), drmu_env_ver_patch(du),
                drmu_env_desc(du));
 
-        for (i = 0; (dn = drmu_env_conn_find_n(du, i)) != NULL; ++i) {
-            drmu_tri_t live = drmu_conn_is_live(dn);
-            unsigned int crtc_id = drmu_conn_crtc_id_get(dn);
-
-            printf("    [%d] %-16s ", i, drmu_conn_name(dn));
-            if (crtc_id == 0)
-                printf("             ");
-            else
-                printf("crtc_id=%-5d", crtc_id);
-            if (live != DRMU_TRI_FALSE) {
-                if (live == DRMU_TRI_TRUE)
-                    printf("Connected");
-                else
-                    printf("Unknown");
+        if ((flags & CONNSCAN_CAPS) != 0) {
+            for (i = 1;; ++i) {
+                uint64_t value;
+                int rv = drmu_env_get_cap(du, i, &value);
+                if (rv >= 0) {
+                    printf("    Cap %2d : %22s = %"PRId64, i, cap_to_name(i), value);
+                    switch (i) {
+                        case DRM_CAP_PRIME:
+                            printf(" (");
+                            if ((value & DRM_PRIME_CAP_IMPORT) != 0)
+                                printf(" IMPORT");
+                            if ((value & DRM_PRIME_CAP_EXPORT) != 0)
+                                printf(" EXPORT");
+                            if ((value & ~(DRM_PRIME_CAP_EXPORT | DRM_PRIME_CAP_IMPORT)) != 0)
+                                printf(" ????");
+                            printf(" )");
+                            break;
+                        default:
+                            break;
+                    }
+                    printf("\n");
+                }
+                else if (i > 64)
+                    break;
             }
-            printf("\n");
+        }
+
+        if ((flags & CONNSCAN_CONNS) != 0) {
+            for (i = 0; (dn = drmu_env_conn_find_n(du, i)) != NULL; ++i) {
+                drmu_tri_t live = drmu_conn_is_live(dn);
+                unsigned int crtc_id = drmu_conn_crtc_id_get(dn);
+
+                printf("    [%d] %-16s ", i, drmu_conn_name(dn));
+                if (crtc_id == 0)
+                    printf("             ");
+                else
+                    printf("crtc_id=%-5d", crtc_id);
+                if (live != DRMU_TRI_FALSE) {
+                    if (live == DRMU_TRI_TRUE)
+                        printf("Connected");
+                    else
+                        printf("Unknown");
+                }
+                printf("\n");
+            }
         }
 
         drmu_env_unref(&du);
@@ -784,8 +852,14 @@ usage()
            "-C <conn name>\n"
            "    Use connection name\n"
            "-c  set con colorspace to (string) <colourspace>\n"
+           "--capabilities\n"
+           "    list all capabilities for all the cards we can use, can be combined with other\n"
+           "    cardinfo options\n"
+           "--cardinfo\n"
+           "    list all cardinfo we know for all cards we can use\n"
            "--connectors\n"
-           "    list all connectors we can use and the cards they are on\n"
+           "    list all connectors for all the cards we can use, can be combined with other\n"
+           "    cardinfo options\n"
            "-e <encoding>\n"
            "    set encoding of frame buffer (YUV only): 609, 709, 2020 (default)\n"
            "-f <a>,<b>,<c>,<d>\n"
@@ -925,6 +999,20 @@ static const struct option longopts[] =
         .flag = NULL,
         .val = OPT_WBFILE
     },
+#define OPT_LIST_CAPS 268
+    {
+        .name = "capabilities",
+        .has_arg = 0,
+        .flag = NULL,
+        .val = OPT_LIST_CAPS
+    },
+#define OPT_LIST_CARDINFO 269
+    {
+        .name = "cardinfo",
+        .has_arg = 0,
+        .flag = NULL,
+        .val = OPT_LIST_CARDINFO
+    },
     {
         .name = NULL,
         .has_arg = 0,
@@ -993,6 +1081,7 @@ int main(int argc, char *argv[])
     const char * raw_filename = NULL;
     const char * wb_filename = "wb.rgb";
     const drmu_fmt_info_t * src_fi = 0;
+    unsigned int connscan_flags = 0;
 
     while ((c = getopt_long(argc, argv, "8C:c:e:f:FgHpM:mP:r:R:sTvwWy", longopts, NULL)) != -1) {
         switch (c) {
@@ -1018,6 +1107,15 @@ int main(int argc, char *argv[])
                 break;
             case OPT_LIST_CONNS:
                 test_type = TEST_LIST_CONNS;
+                connscan_flags |= CONNSCAN_CONNS;
+                break;
+            case OPT_LIST_CAPS:
+                test_type = TEST_LIST_CONNS;
+                connscan_flags |= CONNSCAN_CAPS;
+                break;
+            case OPT_LIST_CARDINFO:
+                test_type = TEST_LIST_CONNS;
+                connscan_flags = ~0U; // Everything
                 break;
             case OPT_SIZE:
             {
@@ -1191,7 +1289,7 @@ int main(int argc, char *argv[])
         range = default_range;
 
     if (test_type == TEST_LIST_CONNS) {
-        list_conns();
+        list_cardinfo(connscan_flags);
         goto done_du_dout;
     }
 
