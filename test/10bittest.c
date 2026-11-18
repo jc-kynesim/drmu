@@ -1083,6 +1083,7 @@ static const struct option longopts[] =
         .has_arg = 0,
         .flag = NULL,
         .val = OPT_LIST_CARDINFO
+    },
 #define OPT_LIST_PIPES 270
     {
         .name = "pipes",
