@@ -326,9 +326,17 @@ typedef struct drmu_fb_alloc_fns_s {
     // Returns buffer env
     void * (* alloc_buf)(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int *pHeight,
                          unsigned int * pPitch, size_t * pSize);
-    void * (* buf_mmap)(void * buf);
+
+    // Called once
+    void * (* buf_mmap)(void * buf, size_t size);
     drmu_bo_t * (* buf_bo)(void * buf);
     int (* buf_fd)(void * buf);
+
+    // Called before buf_free to match the buf_xxx calls (NIF (null) is OK)
+    void (* rel_mmap)(void * buf, void * map, size_t size);
+    void (* rel_bo)(void * buf, drmu_bo_t * bo);
+    void (* rel_fd)(void * buf, int fd);
+
     void (* buf_free)(void * v);
 
     void (* env_free)(void * v);

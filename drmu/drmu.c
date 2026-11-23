@@ -1803,13 +1803,27 @@ struct drmu_buf_s {
     drmu_benv_t * benv;
     void * abuf;
 
+    int fd;
+    drmu_bo_t * bo;
+    void * map;
     size_t size;
 };
 
 static void
 dbuf_free(drmu_buf_t * dbuf)
 {
-    dbuf->benv->fns->buf_free(dbuf->abuf);
+    const drmu_fb_alloc_fns_t * const fns = dbuf->benv->fns;
+    void * const buf = dbuf->abuf;
+
+    if (dbuf->map != NULL && fns->rel_mmap)
+        fns->rel_mmap(buf, dbuf->map, dbuf->size);
+    if (dbuf->fd != -1 && fns->rel_fd)
+        fns->rel_fd(buf, dbuf->fd);
+    if (dbuf->bo != NULL && fns->rel_bo)
+        fns->rel_bo(buf, dbuf->bo);
+
+    fns->buf_free(buf);
+
     drmu_benv_unref(&dbuf->benv);
     free(dbuf);
 }
@@ -1825,6 +1839,7 @@ drmu_buf_new(drmu_benv_t * const benv,
         return NULL;
 
     atomic_init(&dbuf->ref_count, 0);
+    dbuf->fd = -1;
     dbuf->benv = drmu_benv_ref(benv);
 
     if ((dbuf->abuf = benv->fns->alloc_buf(benv->fn_v, bpp, pWidth, pHeight, pPitch, &dbuf->size)) == NULL)
@@ -1858,7 +1873,9 @@ drmu_buf_bo(drmu_buf_t * const dbuf)
     if (dbuf == NULL)
         return NULL;
 
-    return dbuf->benv->fns->buf_bo(dbuf->abuf);
+    if (dbuf->bo == NULL && dbuf->benv->fns->buf_bo)
+        dbuf->bo = dbuf->benv->fns->buf_bo(dbuf->abuf);
+    return dbuf->bo;
 }
 
 int
@@ -1867,7 +1884,9 @@ drmu_buf_fd(drmu_buf_t * const dbuf)
     if (dbuf == NULL)
         return -1;
 
-    return dbuf->benv->fns->buf_fd(dbuf->abuf);
+    if (dbuf->fd == -1 && dbuf->benv->fns->buf_fd)
+        dbuf->fd = dbuf->benv->fns->buf_fd(dbuf->abuf);
+    return dbuf->fd;
 }
 
 void *
@@ -1876,7 +1895,9 @@ drmu_buf_mmap(drmu_buf_t * const dbuf)
     if (dbuf == NULL)
         return NULL;
 
-    return dbuf->benv->fns->buf_mmap(dbuf->abuf);
+    if (dbuf->map == NULL && dbuf->benv->fns->buf_mmap)
+        dbuf->map = dbuf->benv->fns->buf_mmap(dbuf->abuf, dbuf->size);
+    return dbuf->map;
 }
 
 size_t
@@ -1993,9 +2014,7 @@ typedef struct fb_alloc_bo_env_s {
 } fb_alloc_bo_env_t;
 
 typedef struct fb_alloc_bo_buf_s {
-    struct drm_mode_create_dumb dumb;
     drmu_bo_t * bo;
-    void * map_ptr;
 } fb_alloc_bo_buf_t;
 
 static void *
@@ -2004,21 +2023,22 @@ fb_alloc_bo_alloc_buf(void * env, unsigned int bpp, unsigned int * pWidth, unsig
 {
     drmu_env_t * du = env;
     fb_alloc_bo_buf_t * const abuf = calloc(1, sizeof(*abuf));
+    struct drm_mode_create_dumb dumb = {
+        .bpp    = bpp,
+        .width  = *pWidth,
+        .height = *pHeight
+    };
 
     if (abuf == NULL)
         goto fail;
 
-    abuf->dumb.bpp    = bpp;
-    abuf->dumb.width  = *pWidth;
-    abuf->dumb.height = *pHeight;
-
-    if ((abuf->bo = drmu_bo_new_dumb(du, &abuf->dumb)) == NULL)
+    if ((abuf->bo = drmu_bo_new_dumb(du, &dumb)) == NULL)
         goto fail;
 
-    *pWidth  = abuf->dumb.width;
-    *pHeight = abuf->dumb.height;
-    *pPitch  = abuf->dumb.pitch;
-    *pSize   = abuf->dumb.size;
+    *pWidth  = dumb.width;
+    *pHeight = dumb.height;
+    *pPitch  = dumb.pitch;
+    *pSize   = dumb.size;
     return abuf;
 
 fail:
@@ -2031,17 +2051,18 @@ fail:
 }
 
 static void *
-fb_alloc_bo_buf_mmap(void * v)
+fb_alloc_bo_buf_mmap(void * v, size_t size)
 {
     fb_alloc_bo_buf_t * const abuf = v;
 
-    // **** Where do we unmap?
+    return drmu_bo_mmap(abuf->bo, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE);
+}
 
-    if (abuf->map_ptr == NULL)
-        abuf->map_ptr = drmu_bo_mmap(abuf->bo, abuf->dumb.size,
-                                     PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE);
-
-    return abuf->map_ptr;
+static void
+fb_alloc_bo_rel_mmap(void * v, void * map, size_t size)
+{
+    (void)v;
+    munmap(map, size);
 }
 
 static drmu_bo_t *
@@ -2053,13 +2074,18 @@ fb_alloc_bo_buf_bo(void * v)
 }
 
 static int
-fb_alloc_bo_buf_fd(void * buf)
+fb_alloc_bo_buf_fd(void * v)
+{
+    fb_alloc_bo_buf_t * const abuf = v;
+
+    return drmu_bo_export_fd(abuf->bo, 0);
+}
+
+static void
+fb_alloc_bo_rel_fd(void * buf, int fd)
 {
     (void)buf;
-
-    // **** NIF
-
-    return -1;
+    close(fd);
 }
 
 static void
@@ -2082,6 +2108,9 @@ static const drmu_fb_alloc_fns_t fb_alloc_bo_fns = {
     .buf_mmap   = fb_alloc_bo_buf_mmap,
     .buf_bo     = fb_alloc_bo_buf_bo,
     .buf_fd     = fb_alloc_bo_buf_fd,
+    .rel_mmap   = fb_alloc_bo_rel_mmap,
+    // .rel_bo NULL
+    .rel_fd     = fb_alloc_bo_rel_fd,
     .buf_free   = fb_alloc_bo_buf_free,
     .env_free   = fb_alloc_bo_env_free,
 };
