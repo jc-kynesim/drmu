@@ -318,8 +318,8 @@ int drmprime_video_get_buffer2(drmprime_video_env_t * const dpo, struct AVCodecC
     drmu_fb_crop_frac_set(gb2->fb, drmu_rect_shl16((drmu_rect_t){
         .x = frame->crop_left,
         .y = frame->crop_top,
-        .w = w - (frame->crop_left + frame->crop_right),
-        .h = h - (frame->crop_top + frame->crop_bottom)}));
+        .w = frame->width - (frame->crop_left + frame->crop_right),
+        .h = frame->height - (frame->crop_top + frame->crop_bottom)}));
 
     frame->buf[0] = av_buffer_create((uint8_t*)gb2, sizeof(*gb2), gb2_free, gb2, 0);
 
