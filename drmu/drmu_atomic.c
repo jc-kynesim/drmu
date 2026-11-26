@@ -951,9 +951,12 @@ drmu_atomic_commit_test(const drmu_atomic_t * const da, uint32_t flags, drmu_ato
         aprop_hdr_atomic_fill(&da->props, obj_ids, prop_counts, prop_ids, prop_values);
 
         rv = drmu_ioctl(du, DRM_IOCTL_MODE_ATOMIC, &atomic);
-        if (rv == 0)
+        // Only run callbacks if something was actually committed
+        // Nothing has happened on failure or TEST_ONLY
+        if (rv == 0 && (flags & DRM_MODE_ATOMIC_TEST_ONLY) == 0) {
             drmu_atomic_run_prop_commit_callbacks(da);
-        drmu_atomic_run_commit_callbacks(da);
+            drmu_atomic_run_commit_callbacks(da);
+        }
 
         if (rv  == 0 || !da_fail)
             return rv;

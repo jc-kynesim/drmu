@@ -246,6 +246,9 @@ queue_prod_cb(void * v, short revents)
     else {
         drmu_err(du, "[%d]: Atomic commit failed: %s", aq->qno, strerror(-rv));
         drmu_atomic_dump(aq->cur_flip);
+        // We are abandoning this atomic - run the commit callbacks (once) so
+        // that anything waiting on them doesn't wait forever
+        drmu_atomic_run_commit_callbacks(aq->cur_flip);
         drmu_atomic_unref(&aq->cur_flip);
         aq->retry_count = 0;
         // We haven't had a good commit so _unlock must not be called so no
