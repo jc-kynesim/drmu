@@ -229,6 +229,9 @@ queue_prod_cb(void * v, short revents)
         else {
             // Must merge cur into last rather than just replace last as there may
             // still be things on screen not updated by the current commit
+            // The commit callbacks have been run and must not accumulate on
+            // last_flip. cur_flip is solely owned by the Q so this is safe.
+            drmu_atomic_clear_commit_callbacks(aq->cur_flip);
             drmu_atomic_move_merge(&aq->last_flip, &aq->cur_flip);
         }
     }
