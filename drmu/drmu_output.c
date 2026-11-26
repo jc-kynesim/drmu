@@ -467,19 +467,24 @@ drmu_output_add_writeback(drmu_output_t * const dout)
 static struct drm_mode_modeinfo
 modeinfo_fake(unsigned int w, unsigned int h)
 {
+    const unsigned int htotal = w + 30;
+    const unsigned int vtotal = h + 20;
+    const unsigned int vrefresh = 60;
+
     return (struct drm_mode_modeinfo){
-        .clock = (h + 30)*(w + 20)*60,
+        // Clock is in kHz
+        .clock = (uint32_t)(((uint64_t)htotal * vtotal * vrefresh + 500) / 1000),
         .hdisplay = w,
         .hsync_start = w + 10,
         .hsync_end = w + 20,
-        .htotal = w + 30,
+        .htotal = htotal,
         .hskew = 0,
         .vdisplay = h,
         .vsync_start = h + 10,
         .vsync_end = h + 12,
-        .vtotal = h + 20,
+        .vtotal = vtotal,
         .vscan = 0,
-        .vrefresh = 60,
+        .vrefresh = vrefresh,
         .type = DRM_MODE_TYPE_USERDEF,
         .flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
         .name = {"fake"},
