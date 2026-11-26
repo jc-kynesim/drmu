@@ -697,7 +697,8 @@ int drmu_atomic_commit_test(const drmu_atomic_t * const da, uint32_t flags, drmu
 // atomics are queued before flip then all will occur on the same flip
 // Not called by _atomic_commit if the commit fails or is TEST_ONLY.
 // If queued then it is called exactly once: on successful commit or when
-// the queue abandons the atomic (commit failure or queue shutdown)
+// the queue abandons the atomic (commit failure, queue shutdown, or the
+// atomic being empty, dropped or replaced - see drmu_queue_queue_tagged)
 // If cb is 0 then NOP
 typedef void drmu_atomic_commit_fn(void * v);
 int drmu_atomic_add_commit_callback(drmu_atomic_t * const da, drmu_atomic_commit_fn * const cb, void * const v);
