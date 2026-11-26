@@ -1098,6 +1098,7 @@ drmu_fb_int_free(drmu_fb_t * const dfb)
         if (drmu_fb_out_fence_wait(dfb, 500) == 0) {
             drmu_err(du, "Out fence stuck in FB free");
             close(dfb->fence_fd);
+            dfb->fence_fd = -1;
         }
     }
 
