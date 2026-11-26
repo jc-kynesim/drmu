@@ -1746,8 +1746,13 @@ drmu_fb_try_reuse(drmu_fb_t * dfb, uint32_t w, uint32_t h, const uint32_t format
     if (w > dfb->fb.width || h > dfb->fb.height || format != dfb->fb.pixel_format || mod != dfb->fb.modifier[0])
         return false;
 
-    dfb->active = drmu_rect_wh(w, h);
-    dfb->crop   = drmu_rect_shl16(dfb->active);
+    // Reset all per-use state to what a newly allocated fb would have so
+    // nothing is inherited from the previous user (pool reuse in particular)
+    // This sets active, crop, chroma siting & colour defaults
+    drmu_fb_int_fmt_size_set(dfb, format, dfb->fb.width, dfb->fb.height, drmu_rect_wh(w, h));
+    dfb->orientation = DRMU_ROTATION_0;
+    dfb->pixel_blend_mode = DRMU_FB_PIXEL_BLEND_UNSET;
+    dfb->hdr_metadata_isset = DRMU_ISSET_UNSET;
     return true;
 }
 
