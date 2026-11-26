@@ -249,17 +249,18 @@ aprop_obj_sub(aprop_obj_t * const po_a, const aprop_obj_t * const po_b)
 }
 
 
+// Fns for props that have no associated object (plain values)
+static const drmu_atomic_prop_fns_t aprop_null_fns = {
+    .ref    = drmu_prop_fn_null_ref,
+    .unref  = drmu_prop_fn_null_unref,
+    .commit = drmu_prop_fn_null_commit
+};
+
 static aprop_prop_t *
 aprop_obj_prop_get(aprop_obj_t * const po, const uint32_t id)
 {
     unsigned int i;
     aprop_prop_t * pp = po->props;
-
-    static const drmu_atomic_prop_fns_t null_fns = {
-        .ref    = drmu_prop_fn_null_ref,
-        .unref  = drmu_prop_fn_null_unref,
-        .commit = drmu_prop_fn_null_commit
-    };
 
     for (i = 0; i != po->n; ++i, ++pp) {
         if (pp->id == id)
@@ -281,7 +282,8 @@ aprop_obj_prop_get(aprop_obj_t * const po, const uint32_t id)
     ++po->n;
 
     pp->id = id;
-    pp->fns = &null_fns;
+    pp->fns = &aprop_null_fns;
+    pp->v = NULL;
     return pp;
 }
 
@@ -679,12 +681,12 @@ drmu_atomic_add_prop_generic(drmu_atomic_t * const da,
         if (pp == NULL)
             return -ENOMEM;
 
+        // Always replace fns & v. If we are overwriting a prop that had an
+        // object with a plain value then we must not keep the old object
         aprop_prop_unref(pp);
         pp->value = value;
-        if (fns) {
-            pp->fns = fns;
-            pp->v = v;
-        }
+        pp->fns = fns ? fns : &aprop_null_fns;
+        pp->v = fns ? v : NULL;
         aprop_prop_ref(pp);
         return 0;
     }
