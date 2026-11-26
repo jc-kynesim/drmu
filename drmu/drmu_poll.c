@@ -367,7 +367,7 @@ drmu_queue_new(struct drmu_env_s * const du)
 
 fail:
     queue_free(aq);
-    return aq;
+    return NULL;
 }
 
 drmu_queue_t *
