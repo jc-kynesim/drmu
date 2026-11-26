@@ -49,7 +49,7 @@ typedef struct drmu_rgba_s {
 static inline uint64_t
 drmu_rgba_to_u64(const drmu_rgba_t rgba)
 {
-    return ((uint64_t)rgba.a << 48) | ((uint64_t)rgba.r << 32) | (rgba.g << 16) | rgba.b;
+    return ((uint64_t)rgba.a << 48) | ((uint64_t)rgba.r << 32) | ((uint64_t)rgba.g << 16) | (uint64_t)rgba.b;
 }
 
 #ifdef __cplusplus
