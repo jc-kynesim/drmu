@@ -708,7 +708,7 @@ drmu_atomic_dump_lvl(const drmu_atomic_t * const da, const int lvl)
     if (!drmu_log_lvl_test(log, lvl))
         return;
 
-    drmu_log_lvl(log, lvl, "Atomic %p: refs %d", da, atomic_load(&da->ref_count)+1);
+    drmu_log_lvl(log, lvl, "Atomic %p: refs %d", (const void *)da,atomic_load(&da->ref_count)+1);
     aprop_hdr_dump(du, log, lvl, &da->props);
 }
 

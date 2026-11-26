@@ -819,7 +819,7 @@ drmu_bo_mmap(const drmu_bo_t * const bo, const size_t length, const int prot, co
         if ((map_ptr = mmap(NULL, length, prot, flags,
                             drmu_fd(du), map_dumb.offset)) == MAP_FAILED) {
             drmu_err(du, "%s: mmap failed (size=%#zx, fd=%d, off=%#"PRIx64"): %s", __func__,
-                     length, drmu_fd(du), map_dumb.offset, strerror(errno));
+                     length, drmu_fd(du), (uint64_t)map_dumb.offset, strerror(errno));
             return NULL;
         }
     }
@@ -933,7 +933,7 @@ drmu_bo_new_fd(drmu_env_t *const du, const int fd)
     pthread_mutex_lock(&boe->lock);
 
     if ((rv = drmu_ioctl(du, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph)) != 0) {
-        drmu_err(du, "Failed to convert fd %d to BO: %s", __func__, fd, strerror(-rv));
+        drmu_err(du, "%s: Failed to convert fd %d to BO: %s", __func__, fd, strerror(-rv));
         goto unlock;
     }
 

@@ -24,8 +24,14 @@ typedef struct drmu_log_env_s {
         enum drmu_log_level_e max_level;
 } drmu_log_env_t;
 
+#ifdef __GNUC__
+#define DRMU_LOG_PRINTF_ATTR(_fmt, _args) __attribute__((format(printf, _fmt, _args)))
+#else
+#define DRMU_LOG_PRINTF_ATTR(_fmt, _args)
+#endif
+
 void drmu_log_generic(const struct drmu_log_env_s * const log, const enum drmu_log_level_e level,
-                      const char * const fmt, ...);
+                      const char * const fmt, ...) DRMU_LOG_PRINTF_ATTR(3, 4);
 
 // Char offset if file, line extracted - func still in format
 #define DRMU_LOG_FMT_OFFSET_FUNC        6
