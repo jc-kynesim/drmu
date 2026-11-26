@@ -155,7 +155,8 @@ drmu_pool_new_alloc(drmu_env_t * const du, const unsigned int total_fbs_max,
 
     if (pool == NULL)
         goto fail0;
-    if ((pool->slots = calloc(total_fbs_max, sizeof(*pool->slots))) == NULL)
+    if (total_fbs_max == 0 ||
+        (pool->slots = calloc(total_fbs_max, sizeof(*pool->slots))) == NULL)
         goto fail1;
 
     pool->du = du;
