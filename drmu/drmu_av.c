@@ -193,20 +193,26 @@ fb_av_color_encoding(const AVFrame * const frame)
         DRMU_COLOR_ENCODING_BT601;
 }
 
+// Unspecified range is treated as limited for YUV and full for everything
+// else - this matches what ffmpeg (swscale) does
 static drmu_color_range_t
-fb_av_color_range(const AVFrame * const frame)
+fb_av_color_range(const drmu_fb_t * const dfb, const AVFrame * const frame)
 {
     switch (frame->color_range)
     {
         case AVCOL_RANGE_MPEG:
             return DRMU_COLOR_RANGE_YCBCR_LIMITED_RANGE;
 
-        case AVCOL_RANGE_UNSPECIFIED:
         case AVCOL_RANGE_JPEG:
+            return DRMU_COLOR_RANGE_YCBCR_FULL_RANGE;
+
+        case AVCOL_RANGE_UNSPECIFIED:
         default:
             break;
     }
-    return DRMU_COLOR_RANGE_YCBCR_FULL_RANGE;
+    return drmu_fmt_info_is_yuv(drmu_fb_format_info_get(dfb)) ?
+        DRMU_COLOR_RANGE_YCBCR_LIMITED_RANGE :
+        DRMU_COLOR_RANGE_YCBCR_FULL_RANGE;
 }
 
 
@@ -337,7 +343,7 @@ drmu_av_fb_frame_metadata_set(drmu_fb_t * const dfb, const AVFrame * const frame
 
     drmu_fb_color_set(dfb,
                       fb_av_color_encoding(frame),
-                      fb_av_color_range(frame),
+                      fb_av_color_range(dfb, frame),
                       fb_av_colorspace(frame));
 
     drmu_fb_chroma_siting_set(dfb,
