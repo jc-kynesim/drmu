@@ -502,8 +502,16 @@ fail_unlock:
     if (wants_prod)
         pollqueue_add_task(aq->prod_pt, 0);
 
+    // The replaced atomic is never going to be committed - run its commit
+    // callbacks so that anything waiting on them doesn't wait forever
+    drmu_atomic_run_commit_callbacks(discard_da);
     drmu_atomic_unref(&discard_da);
 fail_unref:
+    // If we succeeded but still have the atomic then it was either empty or
+    // dropped and so will never be committed - run its commit callbacks for
+    // the same reason as above. (NULL is safe here)
+    if (rv == 0)
+        drmu_atomic_run_commit_callbacks(*ppda);
     drmu_atomic_unref(ppda);
     return rv;
 }
@@ -538,8 +546,9 @@ drmu_queue_wait(drmu_queue_t * const aq)
     ts.tv_sec += 1;  // We should never timeout if all is well - 1 sec is plenty
 
     // wants_prod will be true once Q empty and commit finished
+    // pthread fns return +ve error numbers, we return -ve
     while (!aq->wants_prod)
-        if ((rv = pthread_cond_timedwait(&aq->cond, &aq->lock, &ts)) != 0)
+        if ((rv = -pthread_cond_timedwait(&aq->cond, &aq->lock, &ts)) != 0)
             break;
 
     pthread_mutex_unlock(&aq->lock);

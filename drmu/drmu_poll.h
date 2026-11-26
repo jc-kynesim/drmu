@@ -38,6 +38,13 @@ typedef enum drmu_queue_merge_e {
 // If there is a pending commit this atomic will be merged with it
 // Commits are done with the PAGE_FLIP flag set so we expect the ack
 // on the next page flip.
+//
+// If this returns 0 then any commit callbacks on the atomic will be called
+// exactly once. Normally that is on commit, but if the atomic will never be
+// committed (it was empty, was dropped by _MERGE_DROP, or is later replaced
+// by _MERGE_REPLACE) then they are called at the point it is discarded, in
+// the thread making the queue call. If this returns an error they are not
+// called.
 int drmu_queue_queue_tagged(drmu_queue_t * const aq,
                             const unsigned int tag, const drmu_queue_merge_t qmerge,
                             struct drmu_atomic_s ** ppda);
@@ -55,6 +62,7 @@ int drmu_atomic_queue(struct drmu_atomic_s ** ppda);
 
 // Wait for there to be no pending commit (there may be a commit in
 // progress)
+// Returns 0 if OK, -ETIMEDOUT if still pending after 1 second
 int drmu_queue_wait(drmu_queue_t * const aq);
 
 // Wait on default q
