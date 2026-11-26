@@ -2809,6 +2809,7 @@ conn_init(drmu_env_t * const du, drmu_conn_t * const dn, unsigned int conn_idx, 
             free(dn->modes);
             if (io_alloc(dn->modes, modes_req) == 0) {
                 drmu_err(du, "Failed to alloc modes array");
+                rv = -ENOMEM;
                 goto fail;
             }
             dn->modes_size = modes_req;
@@ -2820,6 +2821,7 @@ conn_init(drmu_env_t * const du, drmu_conn_t * const dn, unsigned int conn_idx, 
             free(dn->enc_ids);
             if (io_alloc(dn->enc_ids, encs_req) == 0) {
                 drmu_err(du, "Failed to alloc encs array");
+                rv = -ENOMEM;
                 goto fail;
             }
             dn->enc_ids_size = encs_req;
