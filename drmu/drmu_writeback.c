@@ -118,6 +118,8 @@ drmu_writeback_env_unref(drmu_writeback_env_t ** const ppwbe)
 
     if (wbe == NULL)
         return;
+    *ppwbe = NULL;
+
     n = atomic_fetch_sub(&wbe->ref_count, 1);
     if (n != 0)
         return;
