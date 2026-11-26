@@ -13,7 +13,7 @@ m_dep = meson.get_compiler('c').find_library('m')
 libavutil_dep = dependency('libavutil')
 threads_dep = dependency('threads')
 libdrm_dep = dependency('libdrm')
-pollqueue_dep = dependency('pollqueue', version : '>=0.1.0',
+pollqueue_dep = dependency('pollqueue', version : '>=0.1.2',
 	not_found_message : 'pollqueue version incompatible; try "meson subprojects update"')
 
 xdri3_dep = dependency('xcb-dri3', required : get_option('xdri3'))

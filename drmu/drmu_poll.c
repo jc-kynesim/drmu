@@ -175,12 +175,13 @@ struct drmu_queue_s {
     sem_t * finish_sem;
 };
 
+// Do the work of the prod callback
+// Caller must hold a ref on aq as unrefing an atomic can cause user callbacks
+// that drop what would otherwise be the last ref to the Q
 static void
-queue_prod_cb(void * v, short revents)
+queue_prod(drmu_queue_t * const aq)
 {
-    drmu_queue_t * const aq = v;
     drmu_env_t * const du = aq->du;
-    (void)revents;
     uint32_t flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
     unsigned int prod_time = 0;
     int rv;
@@ -259,12 +260,43 @@ queue_prod_cb(void * v, short revents)
     pollqueue_add_task(aq->prod_pt, prod_time);
 }
 
+// Take a ref iff the Q is not already being freed
+// Returns true if ref taken
+static bool
+queue_ref_live(drmu_queue_t * const aq)
+{
+    int n = atomic_load(&aq->ref_count);
+    while (n >= 0 && !atomic_compare_exchange_weak(&aq->ref_count, &n, n + 1))
+        /* loop */;
+    return n >= 0;
+}
+
+static void
+queue_prod_cb(void * v, short revents)
+{
+    drmu_queue_t * aq = v;
+    (void)revents;
+
+    // Hold a ref for the duration of the callback so aq cannot vanish under
+    // us. If we can't get one then the Q is being freed in another thread
+    // which will be waiting in polltask_delete for us to return.
+    if (!queue_ref_live(aq))
+        return;
+
+    queue_prod(aq);
+
+    // If ours was the last ref then this will free the Q from within its
+    // own poll thread - queue_free copes with that
+    drmu_queue_unref(&aq);
+}
+
 static void
 queue_free(drmu_queue_t * const aq)
 {
     sem_t * const finish_sem = aq->finish_sem;
 
-    // Delete will wait for a running polltask to finish
+    // Delete will wait for a running polltask to finish unless we are in
+    // the poll thread in which case the delete is deferred until we return
     polltask_delete(&aq->prod_pt);
 
     next_flip_uninit(&aq->next);
@@ -275,7 +307,11 @@ queue_free(drmu_queue_t * const aq)
 
     drmu_atomic_unref(&aq->last_flip);
 
-    pollqueue_finish(&aq->pq);
+    // If we are being freed from within our own poll thread then we cannot
+    // wait for it to terminate, so just unref; it will tidy itself up once
+    // the callback returns.
+    if (pollqueue_finish(&aq->pq) == -EDEADLK)
+        pollqueue_unref(&aq->pq);
 
     pthread_cond_destroy(&aq->cond);
     pthread_mutex_destroy(&aq->lock);
