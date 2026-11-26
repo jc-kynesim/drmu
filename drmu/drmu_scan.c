@@ -275,7 +275,8 @@ drmu_scan_output2(drmu_env_t ** const pDu,
         int score;
 
         if ((score = mk_output(du, module_name, conn_name, &dout,
-                               DRMU_OUTPUT_FLAG_ADD_SCORE_GT(score_best))) >= 0) {
+                               DRMU_OUTPUT_FLAG_ADD_RETURN_SCORE |
+                                   DRMU_OUTPUT_FLAG_ADD_SCORE_GT(score_best))) >= 0) {
             drmu_debug(du, "Added output OK");
             drmu_output_unref(&dout_best);
             dout_best = dout;
