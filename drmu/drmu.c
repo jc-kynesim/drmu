@@ -30,7 +30,7 @@
 
 #include <linux/dma-buf.h>
 
-#define TRACE_PROP_NEW 0
+#define TRACE_PROP_NEW 1
 
 #ifndef OPT_IO_CALLOC
 #define OPT_IO_CALLOC 0
@@ -467,12 +467,12 @@ drmu_prop_enum_new(drmu_env_t * const du, const uint32_t id)
 
 #if TRACE_PROP_NEW
     if (!pen->n) {
-        drmu_info(du, "%32s %2d: no properties");
+        drmu_info(du, "%32s %2d: no properties", pen->name, pen->id);
     }
     else {
         unsigned int i;
         for (i = 0; i != pen->n; ++i) {
-            drmu_info(du, "%32s %2d:%02d: %32s %#"PRIx64, pen->name, pen->id, i, pen->enums[i].name, pen->enums[i].value);
+            drmu_info(du, "%32s %2d:%02d: %32s %#"PRIx64, pen->name, pen->id, i, pen->enums[i].name, (uint64_t)pen->enums[i].value);
         }
     }
 #endif
@@ -2715,8 +2715,8 @@ struct drmu_conn_s {
     struct {
         drmu_prop_object_t * crtc_id;
         drmu_prop_range_t * max_bpc;
-        drmu_prop_enum_t * colorspace;
         drmu_prop_enum_t * broadcast_rgb;
+        drmu_prop_enum_t * colorspace;
         drmu_prop_bitmask_t * rotation;
         uint32_t hdr_output_metadata;
         uint32_t writeback_out_fence_ptr;
@@ -3209,6 +3209,7 @@ typedef struct drmu_plane_s {
         drmu_prop_range_t * chroma_siting_h;
         drmu_prop_range_t * chroma_siting_v;
         drmu_prop_range_t * zpos;
+        drmu_prop_enum_t * color_pipeline;
     } pid;
 
     unsigned int rot_mask;
@@ -3339,6 +3340,26 @@ bool
 drmu_plane_rotation_valid(const drmu_plane_t * const dp, const unsigned int rot)
 {
     return drmu_rotation_is_valid(rot) && ((dp->rot_mask >> rot) & 1) != 0;
+}
+
+int
+drmu_plane_color_pipeline(const drmu_plane_t * const dp, int n, uint32_t * pId, const char ** pName)
+{
+    uint64_t value;
+    const char * name;
+    int rv = drmu_prop_enum_n(dp->pid.color_pipeline, n, &value, &name);
+
+    if (pId != NULL)
+        *pId = (uint32_t)value;
+    if (pName != NULL)
+        *pName = name;
+
+    if (value > UINT32_MAX) {
+        drmu_err(dp->du, "%s: Id value out of range", __func__);
+        return -EINVAL;
+    }
+
+    return rv;
 }
 
 static int
@@ -3498,6 +3519,7 @@ plane_uninit(drmu_plane_t * const dp)
     drmu_prop_enum_delete(&dp->pid.pixel_blend_mode);
     drmu_prop_enum_delete(&dp->pid.rotation);
     drmu_prop_range_delete(&dp->pid.zpos);
+    drmu_prop_enum_delete(&dp->pid.color_pipeline);
     free(dp->fmt_idxs);
     dp->fmt_idxs = NULL;
     drmu_blob_unref(&dp->formats_blob);
@@ -3571,6 +3593,7 @@ plane_init(drmu_env_t * const du, drmu_plane_t * const dp, const uint32_t plane_
     dp->pid.chroma_siting_h  = drmu_prop_range_new(du, drmu_props_name_to_id(props, "CHROMA_SITING_H"));
     dp->pid.chroma_siting_v  = drmu_prop_range_new(du, drmu_props_name_to_id(props, "CHROMA_SITING_V"));
     dp->pid.zpos             = drmu_prop_range_new(du, drmu_props_name_to_id(props, "zpos"));
+    dp->pid.color_pipeline   = drmu_prop_enum_new(du, drmu_props_name_to_id(props, "COLOR_PIPELINE"));
 
     dp->rot_mask = rotation_make_array(dp->pid.rotation, dp->rot_vals);
 
@@ -4187,6 +4210,16 @@ drmu_env_new_fd2(const int fd, const struct drmu_log_env_s * const log,
     // We would like to see writeback connectors
     if (env_set_client_cap(du, DRM_CLIENT_CAP_WRITEBACK_CONNECTORS, 1) != 0)
         drmu_debug(du, "Failed to set writeback cap");
+
+    if (env_set_client_cap(du, DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE, 1) != 0)
+        drmu_info(du, "No color pipeline");
+    else
+        drmu_info(du, "Have plane color pipeline");
+
+    if ((rv = env_set_client_cap(du, 8, 1)) != 0) {
+        drmu_info(du, "No color pipeline+1: %d (%s)", rv, strerror(-rv));
+    } else
+        drmu_info(du, "Have plane color pipeline+1");
 
     {
         struct drm_mode_get_plane_res res;

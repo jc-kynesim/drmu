@@ -23,6 +23,7 @@
 #include "drmu_fourcc.h"
 #include "drmu_log.h"
 #include "drmu_output.h"
+#include "drmu_pipe.h"
 #include "drmu_scan.h"
 #include "drmu_util.h"
 #include "drmu_writeback.h"
@@ -635,6 +636,76 @@ planes_print_fmts(const char * const name, const unsigned int n1, const unsigned
 }
 
 static void
+list_pipes(drmu_env_t * const du)
+{
+    unsigned int i;
+    drmu_plane_t * dp;
+
+    for (i = 0; (dp = drmu_env_plane_find_n(du, i)) != NULL ; ++i) {
+        unsigned int j;
+        uint32_t pid;
+        const char * name;
+
+        printf("Plane %d\n", i);
+
+        for (j = 0; drmu_plane_color_pipeline(dp, j, &pid, &name) == 0; ++j) {
+            drmu_pipe_t *pipe;
+            drmu_colorop_seq_t *seq;
+
+            printf("  Pipe[%d]: id=%3d  %s\n", j, pid, name);
+            pipe = drmu_pipe_new_pid(du, pid);
+            if (pipe == NULL) {
+                printf("    None\n");
+                continue;
+            }
+
+            if ((seq = drmu_pipe_colorop_seq_load(pipe)) == NULL) {
+                printf("    ** Error **\n");
+            }
+            else {
+                unsigned int k;
+                drmu_colorop_t * dco;
+                for (k = 0; (dco = drmu_colorop_seq_n(seq, k)) != NULL; ++k) {
+                    drmu_colorop_type_t type = drmu_colorop_type(dco);
+                    printf("      [%2d] %s\n", k, drmu_colorop_type_str(type));
+                    printf("        Bypass: %s\n", drmu_colorop_bypass(dco) ? "True" : "False");
+                    switch (type) {
+                        case DRMU_COLOROP_TYPE_1D_CURVE:
+                            printf("        Curve:  %s\n", drmu_colorop_1d_curve_type(dco));
+                            break;
+                        case DRMU_COLOROP_TYPE_MULTIPLIER:
+                            printf("        Value:  %g\n", drmu_colorop_multiplier(dco));
+                            break;
+                        case DRMU_COLOROP_TYPE_3X4_MATRIX:
+                        {
+                            unsigned int x, y;
+                            const double (*vals)[4] = drmu_colorop_3x4_matrix(dco);
+                            for (y = 0; y != 3; ++y) {
+                                printf("        %s  ", y == 0 ? "Value:" : "      ");
+                                for (x = 0; x != 4; ++x)
+                                    printf(" %15.8g", vals[y][x]);
+                                printf("\n");
+                            }
+                            break;
+                        }
+                        default:
+                            printf("        Unknown\n");
+                            break;
+                    }
+                }
+            }
+
+            drmu_colorop_seq_unref(&seq);
+            drmu_pipe_unref(&pipe);
+        }
+
+        if (j == 0)
+            printf("  None\n");
+
+    }
+}
+
+static void
 list_fmts(drmu_env_t * const du)
 {
     unsigned int n = 0;
@@ -1013,6 +1084,13 @@ static const struct option longopts[] =
         .flag = NULL,
         .val = OPT_LIST_CARDINFO
     },
+#define OPT_LIST_PIPES 270
+    {
+        .name = "pipes",
+        .has_arg = 0,
+        .flag = NULL,
+        .val = OPT_LIST_PIPES
+    },
     {
         .name = NULL,
         .has_arg = 0,
@@ -1032,6 +1110,7 @@ enum test_type_e {
     TEST_LIST_FORMATS,
     TEST_FILE,
     TEST_LIST_CONNS,
+    TEST_LIST_PIPES,
 };
 
 int main(int argc, char *argv[])
@@ -1116,6 +1195,9 @@ int main(int argc, char *argv[])
             case OPT_LIST_CARDINFO:
                 test_type = TEST_LIST_CONNS;
                 connscan_flags = ~0U; // Everything
+                break;
+            case OPT_LIST_PIPES:
+                test_type = TEST_LIST_PIPES;
                 break;
             case OPT_SIZE:
             {
@@ -1330,6 +1412,10 @@ int main(int argc, char *argv[])
 
     if (test_type == TEST_LIST_FORMATS) {
         list_fmts(du);
+        goto done_du_dout;
+    }
+    if (test_type == TEST_LIST_PIPES) {
+        list_pipes(du);
         goto done_du_dout;
     }
 

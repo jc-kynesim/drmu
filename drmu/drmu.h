@@ -542,6 +542,9 @@ bool drmu_plane_format_check(const drmu_plane_t * const dp, const uint32_t forma
 unsigned int drmu_plane_rotation_mask(const drmu_plane_t * const dp);
 // Is rot a valid rotation for this plane?
 bool drmu_plane_rotation_valid(const drmu_plane_t * const dp, const unsigned int rot);
+// Get the name & id of the nth color pipeline. pId & pName may be NULL
+// -EINVAL if no pipelines, -ENOENT if no more values, 0 OK
+int drmu_plane_color_pipeline(const drmu_plane_t * const dp, int n, uint32_t * pId, const char ** pName);
 
 // Alpha: -1 = no not set, 0 = transparent, 0xffff = opaque
 #define DRMU_PLANE_ALPHA_UNSET                  (-1)
