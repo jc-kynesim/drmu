@@ -202,9 +202,10 @@ drmu_fb_vlc_pic_set_metadata(drmu_fb_t * const dfb, const picture_t * const pic)
 drmu_fb_t *
 drmu_fb_vlc_new_pic_attach(drmu_env_t * const du, picture_t * const pic)
 {
-    int i, j, n;
+    int i;
     drmu_fb_t * const dfb = drmu_fb_int_alloc(du);
     const AVDRMFrameDescriptor * const desc = drm_prime_get_desc(pic);
+    const AVDRMLayerDescriptor * layer;
     fb_aux_pic_t * aux = NULL;
 
     if (dfb == NULL) {
@@ -216,13 +217,34 @@ drmu_fb_vlc_new_pic_attach(drmu_env_t * const du, picture_t * const pic)
         drmu_err(du, "%s: Missing descriptor", __func__);
         goto fail;
     }
-    if (desc->nb_objects > 4) {
-        drmu_err(du, "%s: Bad descriptor", __func__);
+    // We only support a single layer (containing all the planes) - that is
+    // what everything we expect to see produces. Multi-layer descriptors
+    // (e.g. VAAPI separate layers) have a format per layer which we can't
+    // turn into a single fb format.
+    if (desc->nb_objects < 1 || desc->nb_objects > 4 || desc->nb_layers != 1) {
+        drmu_err(du, "%s: Unsupported descriptor: objects=%d, layers=%d", __func__,
+                 desc->nb_objects, desc->nb_layers);
         goto fail;
+    }
+    layer = desc->layers + 0;
+
+    // Check that we don't overflow our (or DRMs) plane arrays and that
+    // the planes reference objects that exist
+    if (layer->nb_planes < 1 || layer->nb_planes > 4) {
+        drmu_err(du, "%s: Bad descriptor: planes=%d", __func__, layer->nb_planes);
+        goto fail;
+    }
+    for (i = 0; i < layer->nb_planes; ++i)
+    {
+        const int obj_idx = layer->planes[i].object_index;
+        if (obj_idx < 0 || obj_idx >= desc->nb_objects) {
+            drmu_err(du, "%s: Bad descriptor: bad object index %d", __func__, obj_idx);
+            goto fail;
+        }
     }
 
     drmu_fb_int_fmt_size_set(dfb,
-                             desc->layers[0].format,
+                             layer->format,
                              pic->format.i_width,
                              pic->format.i_height,
                              drmu_rect_vlc_pic_crop(pic));
@@ -245,16 +267,12 @@ drmu_fb_vlc_new_pic_attach(drmu_env_t * const du, picture_t * const pic)
         drmu_fb_int_bo_set(dfb, i, bo);
     }
 
-    n = 0;
-    for (i = 0; i < desc->nb_layers; ++i)
+    for (i = 0; i < layer->nb_planes; ++i)
     {
-        for (j = 0; j < desc->layers[i].nb_planes; ++j)
-        {
-            const AVDRMPlaneDescriptor *const p = desc->layers[i].planes + j;
-            const AVDRMObjectDescriptor *const obj = desc->objects + p->object_index;
+        const AVDRMPlaneDescriptor *const p = layer->planes + i;
+        const AVDRMObjectDescriptor *const obj = desc->objects + p->object_index;
 
-            drmu_fb_int_layer_mod_set(dfb, n++, p->object_index, p->pitch, p->offset, obj->format_modifier);
-        }
+        drmu_fb_int_layer_mod_set(dfb, i, p->object_index, p->pitch, p->offset, obj->format_modifier);
     }
 
     drmu_fb_vlc_pic_set_metadata(dfb, pic);
