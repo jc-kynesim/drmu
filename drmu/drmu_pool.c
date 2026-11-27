@@ -191,9 +191,14 @@ pool_fb_pre_delete_cb(drmu_fb_t * dfb, void * v)
     // If dead set then might as well delete now
     // It should all work without this shortcut but this reclaims
     // storage quicker
+    // The pool unref may drop the last ref to the env (via on_delete) so
+    // the fb, which uses the env in its delete, must be completely freed
+    // before that. Pre-delete is unset so this is a simple free, then
+    // return 1 to stop the delete that called us touching the fb again.
     if (pool->dead) {
+        drmu_fb_int_free(dfb);
         drmu_pool_unref(&pool);
-        return 0;
+        return 1;
     }
 
     drmu_fb_ref(dfb);  // Restore ref
