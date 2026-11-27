@@ -1513,8 +1513,17 @@ fb_sync(drmu_fb_t * const dfb, unsigned int flags)
 {
     unsigned int i;
     int rv;
+    // DMA_BUF_SYNC_START is 0 so test for !END
+    const bool is_start = (flags & DMA_BUF_SYNC_END) == 0;
 
     for (i = 0; i != 4; ++i) {
+        // Mapping is lazy and sync only acts on mapped buffers so force the
+        // map on start, otherwise a start before the first drmu_fb_data()
+        // would be skipped leaving an unpaired end. Buffers that cannot be
+        // mapped return NULL here and their sync remains a no-op.
+        if (is_start)
+            (void)drmu_buf_mmap(dfb->dbufs[i]);
+
         if ((rv = drmu_buf_sync(dfb->dbufs[i], flags)) != 0) {
             drmu_debug(dfb->du, "%s: buf sync failed: flags=%#x\n", __func__, flags);
             return rv;
