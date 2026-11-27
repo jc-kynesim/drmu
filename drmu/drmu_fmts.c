@@ -450,12 +450,18 @@ bool drmu_fmt_info_is_yuv(const drmu_fmt_info_t * const fmt_info)
 {
     return fmt_info != NULL && fmt_info->is_yuv;
 }
+// wdiv & hdiv are used as divisors so return 1 (never 0) if the format is
+// unknown or the plane doesn't exist
 unsigned int drmu_fmt_info_wdiv(const drmu_fmt_info_t * const fmt_info, const unsigned int plane_n)
 {
+    if (fmt_info == NULL || plane_n >= fmt_info->plane_count)
+        return 1;
     return fmt_info->planes[plane_n].xdiv * fmt_info->planes[0].bpg / fmt_info->planes[plane_n].bpg;
 }
 unsigned int drmu_fmt_info_hdiv(const drmu_fmt_info_t * const fmt_info, const unsigned int plane_n)
 {
+    if (fmt_info == NULL || plane_n >= fmt_info->plane_count)
+        return 1;
     return fmt_info->planes[plane_n].ydiv;
 }
 drmu_chroma_siting_t drmu_fmt_info_chroma_siting(const drmu_fmt_info_t * const fmt_info)
