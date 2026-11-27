@@ -163,8 +163,8 @@ drmu_blob_len(const drmu_blob_t * const blob)
     return blob->len;
 }
 
-drmu_blob_t *
-drmu_blob_new(drmu_env_t * const du, const void * const data, const size_t len)
+static drmu_blob_t *
+blob_create(drmu_env_t * const du, void * data, const size_t len)
 {
     int rv;
     drmu_blob_t * blob = calloc(1, sizeof(*blob));
@@ -176,16 +176,12 @@ drmu_blob_new(drmu_env_t * const du, const void * const data, const size_t len)
 
     if (blob == NULL) {
         drmu_err(du, "%s: Unable to alloc blob", __func__);
+        free(data);
         return NULL;
     }
     blob->du = du;
-
-    if ((blob->data = malloc(len)) == NULL) {
-        drmu_err(du, "%s: Unable to alloc blob data", __func__);
-        goto fail;
-    }
+    blob->data = data;
     blob->len = len;
-    memcpy(blob->data, data, len);
 
     if ((rv = drmu_ioctl(du, DRM_IOCTL_MODE_CREATEPROPBLOB, &cblob)) != 0) {
         drmu_err(du, "%s: Unable to create blob: data=%p, len=%zu: %s", __func__,
@@ -200,6 +196,20 @@ drmu_blob_new(drmu_env_t * const du, const void * const data, const size_t len)
 fail:
     blob_free(blob);
     return NULL;
+}
+
+drmu_blob_t *
+drmu_blob_new(drmu_env_t * const du, const void * const data, const size_t len)
+{
+    void * bdata = malloc(len);
+
+    if (bdata == NULL) {
+        drmu_err(du, "%s: Unable to alloc %zu blob data", __func__, len);
+        return NULL;
+    }
+    memcpy(bdata, data, len);
+
+    return blob_create(du, bdata, len);
 }
 
 int
@@ -265,9 +275,8 @@ drmu_blob_copy_id(drmu_env_t * const du, uint32_t blob_id)
     drmu_blob_t * blob = NULL;
 
     if (blob_data_read(du, blob_id, &data, &len) == 0)
-        blob = drmu_blob_new(du, data, len);  // * This copies data - could just get it to take the malloc
+        blob = blob_create(du, data, len);
 
-    free(data);
     return blob;
 }
 
