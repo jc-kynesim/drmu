@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,20 +20,17 @@
 #include "drmu_log.h"
 #include "drmu_pool.h"
 
-typedef enum drmu_dmabuf_type_e {
-    DRMU_DMABUF_TYPE_DMA_HEAP,
-    DRMU_DMABUF_TYPE_UDMABUF,
-} drmu_dmabuf_type_t;
-
+// This is owned by its benv (it is the benv's fn_v and is freed by env_free)
+// so all ref counting is done on the benv
 struct drmu_dmabuf_env_s {
-    atomic_int ref_count;
+    drmu_benv_t * benv;  // Back pointer - not a ref
     drmu_env_t * du;
-    drmu_dmabuf_type_t type;
     int fd;
     size_t page_size;
 };
 
-static int buf_udma_alloc(drmu_dmabuf_env_t * const dde, struct dma_heap_allocation_data * const data)
+// Returns dmabuf fd or -errno on failure
+static int buf_udma_alloc(drmu_dmabuf_env_t * const dde, const size_t len)
 {
     int err;
     int fd;
@@ -43,7 +39,7 @@ static int buf_udma_alloc(drmu_dmabuf_env_t * const dde, struct dma_heap_allocat
         .memfd = -1,
         .flags = UDMABUF_FLAGS_CLOEXEC,
         .offset = 0,
-        .size = data->len
+        .size = len
     };
 
     if ((fd = memfd_create("drmu-dmabuf", MFD_CLOEXEC | MFD_ALLOW_SEALING)) == -1) {
@@ -52,9 +48,9 @@ static int buf_udma_alloc(drmu_dmabuf_env_t * const dde, struct dma_heap_allocat
         goto fail0;
     }
 
-    if (ftruncate(fd, data->len) == -1) {
+    if (ftruncate(fd, len) == -1) {
         err = -errno;
-        drmu_debug(dde->du, "%s: Failed to resize memfd to %zd\n", __func__, (size_t)data->len);
+        drmu_debug(dde->du, "%s: Failed to resize memfd to %zd\n", __func__, len);
         goto fail_mfd;
     }
 
@@ -72,10 +68,9 @@ static int buf_udma_alloc(drmu_dmabuf_env_t * const dde, struct dma_heap_allocat
             goto fail_mfd;
         }
     }
-    data->fd = fd2;
 
     close(fd);
-    return 0;
+    return fd2;
 
 fail_mfd:
     close(fd);
@@ -84,110 +79,186 @@ fail0:
 
 }
 
+typedef struct dmabuf_buf_s {
+    drmu_env_t * du;
+    int fd;
+} dmabuf_buf_t;
+
+static inline size_t
+dmabuf_pitch(const unsigned int width, const unsigned int bpp)
+{
+    return (size_t)width * ((bpp + 7) / 8);
+}
+
+// Buffer length rounded up to a page
+static inline size_t
+dmabuf_len(const drmu_dmabuf_env_t * const dde, const size_t pitch, const unsigned int height)
+{
+    return (pitch * height + dde->page_size - 1) & ~(dde->page_size - 1);
+}
+
+// Wrap a newly allocated dmabuf fd
+// Takes ownership of fd - closes it on failure
+static void *
+dmabuf_buf_new(drmu_dmabuf_env_t * const dde, const int fd, const size_t pitch, const size_t len,
+               unsigned int * const pPitch, size_t * const pSize)
+{
+    dmabuf_buf_t * const abuf = calloc(1, sizeof(*abuf));
+
+    if (abuf == NULL) {
+        close(fd);
+        return NULL;
+    }
+
+    abuf->du = dde->du;
+    abuf->fd = fd;
+
+    *pPitch = (unsigned int)pitch;
+    *pSize  = len;
+    return abuf;
+}
+
+static void *
+dma_heap_alloc_buf(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int * pHeight,
+                   unsigned int * pPitch, size_t * pSize)
+{
+    drmu_dmabuf_env_t * const dde = env;
+    const size_t pitch = dmabuf_pitch(*pWidth, bpp);
+    struct dma_heap_allocation_data data = {
+        .len = dmabuf_len(dde, pitch, *pHeight),
+        .fd = 0,
+        .fd_flags = O_RDWR | O_CLOEXEC,
+        .heap_flags = 0
+    };
+
+    while (ioctl(dde->fd, DMA_HEAP_IOCTL_ALLOC, &data)) {
+        const int err = errno;
+        if (err == EINTR)
+            continue;
+        drmu_err(dde->du, "Failed to alloc %" PRIu64 " from dma-heap(fd=%d): %d (%s)",
+                (uint64_t)data.len, dde->fd, err, strerror(err));
+        return NULL;
+    }
+
+    return dmabuf_buf_new(dde, data.fd, pitch, (size_t)data.len, pPitch, pSize);
+}
+
+static void *
+udmabuf_alloc_buf(void * env, unsigned int bpp, unsigned int * pWidth, unsigned int * pHeight,
+                  unsigned int * pPitch, size_t * pSize)
+{
+    drmu_dmabuf_env_t * const dde = env;
+    const size_t pitch = dmabuf_pitch(*pWidth, bpp);
+    const size_t len = dmabuf_len(dde, pitch, *pHeight);
+    const int fd = buf_udma_alloc(dde, len);
+
+    if (fd < 0) {
+        drmu_err(dde->du, "Failed to alloc %zd from udmabuf(fd=%d): %d (%s)",
+                 len, dde->fd, -fd, strerror(-fd));
+        return NULL;
+    }
+
+    return dmabuf_buf_new(dde, fd, pitch, len, pPitch, pSize);
+}
+
+static void *
+dmabuf_buf_mmap(void * v, size_t size)
+{
+    dmabuf_buf_t * const abuf = v;
+    void * const map_ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                                abuf->fd, 0);
+
+    if (map_ptr == MAP_FAILED) {
+        drmu_err(abuf->du, "%s: mmap failed (size=%zd, fd=%d): %s", __func__,
+                 size, abuf->fd, strerror(errno));
+        return NULL;
+    }
+    return map_ptr;
+}
+
+static drmu_bo_t *
+dmabuf_buf_bo(void * v)
+{
+    dmabuf_buf_t * const abuf = v;
+    drmu_bo_t * const bo = drmu_bo_new_fd(abuf->du, abuf->fd);
+
+    if (bo == NULL)
+        drmu_err(abuf->du, "%s: Failed to allocate BO", __func__);
+    return bo;
+}
+
+static int
+dmabuf_buf_fd(void * v)
+{
+    dmabuf_buf_t * const abuf = v;
+    return abuf->fd;
+}
+
+// The fd passed in is only valid if someone has asked for it so use the one
+// we own
+static int
+dmabuf_buf_sync(void * v, int fd, void * map, size_t size, unsigned int flags)
+{
+    dmabuf_buf_t * const abuf = v;
+    (void)fd;
+    return drmu_benv_sync_fd(v, abuf->fd, map, size, flags);
+}
+
+static void
+dmabuf_buf_free(void * v)
+{
+    dmabuf_buf_t * const abuf = v;
+    close(abuf->fd);
+    free(abuf);
+}
+
+static void
+dmabuf_env_free(void * v)
+{
+    drmu_dmabuf_env_t * const dde = v;
+
+    drmu_env_unref(&dde->du);
+    if (dde->fd != -1)
+        close(dde->fd);
+    free(dde);
+}
+
+static const drmu_fb_alloc_fns_t dma_heap_alloc_fns = {
+    .alloc_buf = dma_heap_alloc_buf,
+    .buf_mmap  = dmabuf_buf_mmap,
+    .buf_bo    = dmabuf_buf_bo,
+    .buf_fd    = dmabuf_buf_fd,
+    .sync      = dmabuf_buf_sync,
+    .rel_mmap  = drmu_benv_rel_mmap_unmap,
+    .rel_bo    = drmu_benv_rel_bo_unref,
+    .rel_fd    = drmu_benv_rel_fd_nop,  // fd owned by the buf, closed in buf_free
+    .buf_free  = dmabuf_buf_free,
+    .env_free  = dmabuf_env_free,
+};
+
+static const drmu_fb_alloc_fns_t udmabuf_alloc_fns = {
+    .alloc_buf = udmabuf_alloc_buf,
+    .buf_mmap  = dmabuf_buf_mmap,
+    .buf_bo    = dmabuf_buf_bo,
+    .buf_fd    = dmabuf_buf_fd,
+    .sync      = dmabuf_buf_sync,
+    .rel_mmap  = drmu_benv_rel_mmap_unmap,
+    .rel_bo    = drmu_benv_rel_bo_unref,
+    .rel_fd    = drmu_benv_rel_fd_nop,  // fd owned by the buf, closed in buf_free
+    .buf_free  = dmabuf_buf_free,
+    .env_free  = dmabuf_env_free,
+};
+
 drmu_fb_t *
 drmu_fb_new_dmabuf_mod(drmu_dmabuf_env_t * const dde, const uint32_t w, const uint32_t h, const uint32_t format, const uint64_t mod)
 {
-    const drmu_fmt_info_t * const fmti = drmu_fmt_info_find_fmt(format);
-    drmu_env_t * const du = dde->du;
-    unsigned int i;
-    unsigned int layers;
-    unsigned int bypp;
-    uint32_t w2 = (w + 31) & ~31;
-    uint32_t h2 = (h + 15) & ~15;
-    drmu_fb_t * fb;
-    uint32_t offset = 0;
-
-    if (fmti == NULL) {
-        drmu_err(du, "%s: Format not found: %s", __func__, drmu_log_fourcc(format));
-        return NULL;
-    }
-
-    if ((fb = drmu_fb_int_alloc(du)) == NULL)
-        return NULL;
-
-    drmu_fb_int_fmt_size_set(fb, format, w, h, drmu_rect_wh(w, h));
-
-    layers = drmu_fmt_info_plane_count(fmti);
-    bypp = (drmu_fmt_info_pixel_bits(fmti) + 7) / 8;
-
-    for (offset = 0, i = 0; i != layers; ++i) {
-        const uint32_t stride = w2 * bypp / drmu_fmt_info_wdiv(fmti, i);
-        const uint32_t size = stride * h2 / drmu_fmt_info_hdiv(fmti, i);
-        offset += size;
-    }
-
-
-    {
-        struct dma_heap_allocation_data data = {
-            .len = (offset + dde->page_size - 1) & ~(dde->page_size - 1),
-            .fd = 0,
-            .fd_flags = O_RDWR | O_CLOEXEC,
-            .heap_flags = 0
-        };
-        void * map_ptr;
-        drmu_bo_t * bo;
-
-        if (dde->type == DRMU_DMABUF_TYPE_DMA_HEAP) {
-            while (ioctl(dde->fd, DMA_HEAP_IOCTL_ALLOC, &data)) {
-                const int err = errno;
-                if (err == EINTR)
-                    continue;
-                drmu_err(dde->du, "Failed to alloc %" PRIu64 " from dma-heap(fd=%d): %d (%s)",
-                        (uint64_t)data.len, dde->fd, err, strerror(err));
-                goto fail;
-            }
-        }
-        else {
-            // Must be udmabuf
-            int err;
-            if ((err = buf_udma_alloc(dde, &data)) != 0) {
-                drmu_err(dde->du, "Failed to alloc %" PRIu64 " from dma-heap(fd=%d): %d (%s)",
-                        (uint64_t)data.len, dde->fd, err, strerror(err));
-                goto fail;
-            }
-        }
-
-        drmu_fb_int_fd_set(fb, 0, data.fd);
-
-        if ((bo = drmu_bo_new_fd(du, data.fd)) == NULL) {
-            drmu_err(du, "%s: Failed to allocate BO", __func__);
-            goto fail;
-        }
-
-        drmu_fb_int_bo_set(fb, 0, bo);
-
-        if ((map_ptr = mmap(NULL, (size_t)data.len,
-                            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
-                            data.fd, 0)) == MAP_FAILED) {
-            drmu_err(du, "%s: mmap failed (size=%zd, fd=%d): %s", __func__,
-                     (size_t)data.len, data.fd, strerror(errno));
-            goto fail;
-        }
-
-        drmu_fb_int_mmap_set(fb, 0, map_ptr, (size_t)data.len, w2 * bypp);
-    }
-
-    for (offset = 0, i = 0; i != layers; ++i) {
-        const uint32_t stride = w2 * bypp / drmu_fmt_info_wdiv(fmti, i);
-        const uint32_t size = stride * h2 / drmu_fmt_info_hdiv(fmti, i);
-        drmu_fb_int_layer_mod_set(fb, i, 0, stride, offset, mod);
-        offset += size;
-    }
-
-    if (drmu_fb_int_make(fb))
-        goto fail;
-
-    return fb;
-
-fail:
-    drmu_fb_int_free(fb);
-    return NULL;
+    return drmu_fb_new_alloc_multi(dde->du, dde->benv, w, h, format, mod, 0);
 }
 
 drmu_dmabuf_env_t *
 drmu_dmabuf_env_ref(drmu_dmabuf_env_t * const dde)
 {
-    atomic_fetch_add(&dde->ref_count, 1);
+    drmu_benv_ref(dde->benv);
     return dde;
 }
 
@@ -197,40 +268,50 @@ void drmu_dmabuf_env_unref(drmu_dmabuf_env_t ** const ppdde)
     if (dde == NULL)
         return;
     *ppdde = NULL;
-    if (atomic_fetch_sub(&dde->ref_count, 1) != 0)
-        return;
 
-    drmu_env_unref(&dde->du);
-    if (dde->fd != -1)
-        close(dde->fd);
-    free(dde);
+    // Use a local copy as benv_unref NULLs its arg and dde->benv must stay
+    // valid for other ref holders. dde is freed by env_free on last unref.
+    {
+        drmu_benv_t * benv = dde->benv;
+        drmu_benv_unref(&benv);
+    }
+}
+
+// Takes ownership of fd - closes it on failure
+static drmu_dmabuf_env_t *
+dmabuf_env_new(struct drmu_env_s * const du, const int fd, const drmu_fb_alloc_fns_t * const fns)
+{
+    drmu_dmabuf_env_t * dde;
+
+    if (fd == -1)
+        return NULL;
+
+    if ((dde = calloc(1, sizeof(*dde))) == NULL) {
+        close(fd);
+        return NULL;
+    }
+    dde->du = drmu_env_ref(du);
+    dde->fd = fd;
+    dde->page_size = (size_t)sysconf(_SC_PAGE_SIZE);
+
+    if ((dde->benv = drmu_benv_new(du, fns, dde)) == NULL) {
+        dmabuf_env_free(dde);
+        return NULL;
+    }
+
+    return dde;
 }
 
 drmu_dmabuf_env_t *
 drmu_dmabuf_env_new_fd(struct drmu_env_s * const du, const int fd)
 {
-    if (fd == -1) {
-        return NULL;
-    }
-    else {
-        drmu_dmabuf_env_t *const dde = calloc(1, sizeof(*dde));
-        if (dde == NULL) {
-            close(fd);
-            return NULL;
-        }
-        dde->du = drmu_env_ref(du);
-        dde->fd = fd;
-        dde->page_size = (size_t)sysconf(_SC_PAGE_SIZE);
-
-        return dde;
-    }
+    return dmabuf_env_new(du, fd, &dma_heap_alloc_fns);
 }
 
 drmu_dmabuf_env_t *
 drmu_dmabuf_env_new_udmabuf(struct drmu_env_s * const du)
 {
     int fd;
-    drmu_dmabuf_env_t * dde;
 
     while ((fd = open("/dev/udmabuf", O_RDWR | __O_CLOEXEC)) == -1 &&
            errno == EINTR)
@@ -241,12 +322,7 @@ drmu_dmabuf_env_new_udmabuf(struct drmu_env_s * const du)
         return NULL;
     }
 
-    if ((dde = drmu_dmabuf_env_new_fd(du, fd)) == NULL) {
-        return NULL;
-    }
-
-    dde->type = DRMU_DMABUF_TYPE_UDMABUF;
-    return dde;
+    return dmabuf_env_new(du, fd, &udmabuf_alloc_fns);
 }
 
 drmu_dmabuf_env_t *
@@ -263,10 +339,8 @@ drmu_dmabuf_env_new_video(struct drmu_env_s * const du)
     for (pfname = names; *pfname != NULL; ++pfname) {
         const int fd = open(*pfname, O_RDWR | O_CLOEXEC);
         drmu_dmabuf_env_t * const dde = drmu_dmabuf_env_new_fd(du, fd);
-        if (dde != NULL) {
-            dde->type = DRMU_DMABUF_TYPE_DMA_HEAP;
+        if (dde != NULL)
             return dde;
-        }
     }
     return NULL;
 }
