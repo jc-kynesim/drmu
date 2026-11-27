@@ -444,6 +444,8 @@ retry:
     dout->has_max_bpc = drmu_conn_has_hi_bpc(dn);
 
     dout->dns[dout->conn_n++] = dn;
+
+    drmu_crtc_unref(&dout->dc);
     dout->dc = dc;
 
     dout->mode_params = drmu_crtc_mode_simple_params(dout->dc);
