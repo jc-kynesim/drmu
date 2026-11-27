@@ -28,6 +28,8 @@ static const struct parse_rect_check_s {
     {"abc",             -EINVAL, {0, 0, 0, 0}, 0},
     /* error: missing height */
     {"1920x",           -EINVAL, {0, 0, 0, 0}, 0},
+    /* error: missing height with position */
+    {"1920x@100,200",   -EINVAL, {0, 0, 0, 0}, 0},
     /* error: missing width */
     {"x1080",           -EINVAL, {0, 0, 0, 0}, 0},
     /* error: "0x1080" parsed as single hex value 4224, no 'x' separator left */

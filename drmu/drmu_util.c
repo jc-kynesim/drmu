@@ -136,6 +136,8 @@ drmu_parse_rect(const char * s, char ** peos, drmu_rect_t * pRect)
         goto fail;
     s = p + 1;
     pRect->h = (uint32_t)strtoul(s, &p, 0);
+    if (p == s)
+        goto fail;
 
     if (*p == '@') {
         s = p + 1;
