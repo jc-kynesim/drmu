@@ -1,0 +1,39 @@
+#ifndef _DRMU_DRMU_PROPS_H
+#define _DRMU_DRMU_PROPS_H
+
+// Internal props helpers - not part of the public API
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct drmu_env_s;
+
+struct drmu_propinfo_s;
+typedef struct drmu_propinfo_s drmu_propinfo_t;
+
+struct drmu_props_s;
+typedef struct drmu_props_s drmu_props_t;
+
+uint64_t drmu_propinfo_val(const drmu_propinfo_t * const pi);
+uint32_t drmu_propinfo_id(const drmu_propinfo_t * const pi);
+uint32_t drmu_propinfo_flags(const drmu_propinfo_t * const pi);
+
+drmu_props_t * drmu_props_new(struct drmu_env_s * const du, const uint32_t objid, const uint32_t objtype);
+void drmu_props_unref(drmu_props_t ** const ppProps);
+drmu_props_t * drmu_props_ref(drmu_props_t * const props);
+
+const drmu_propinfo_t * drmu_props_name_to_propinfo(const drmu_props_t * const props, const char * const name);
+const drmu_propinfo_t * drmu_props_propinfo_n(const drmu_props_t * const props, const unsigned int n);
+
+uint32_t drmu_props_name_to_id(const drmu_props_t * const props, const char * const name);
+void drmu_props_dump(const drmu_props_t * const props);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
