@@ -3974,8 +3974,8 @@ env_object_state_save(drmu_env_t * const du, const uint32_t obj_id, const uint32
     return drmu_atomic_env_restore_add_snapshot(&da);
 
 fail:
-    if (props)
-        drmu_props_unref(&props);
+    drmu_atomic_unref(&da);
+    drmu_props_unref(&props);
     return rv;
 }
 
