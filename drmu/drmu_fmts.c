@@ -93,6 +93,38 @@
     }
 #define  FMT_ONE_3(CA, CB, CC, NA, NB, NC) FMT_ONE_3_NAMED(CA##CB##CC##NA##NB##NC, CA, CB, CC, NA, NB, NC)
 
+#define  FMT_ONE_2_NAMED(_name, CA, CB, NA, NB)\
+    { .fourcc = DRM_FORMAT_##_name,\
+      .bpp = (NA + NB),\
+      .bit_depth = NA,\
+      .plane_count = 1,\
+      .is_yuv = CTST_##CA || CTST_##CB,\
+      .chans = C_444,\
+      .planes = {{\
+            .bpg = (NA + NB) / 8,\
+            .xdiv = 1, .ydiv = 1,\
+            .pels = {PEL(CB, NB, 0), PEL(CA, NA, NB)}}},\
+      .chroma_siting = SITING_SY_1,\
+      .name=#_name,\
+    }
+#define  FMT_ONE_2(CA, CB, NA, NB) FMT_ONE_2_NAMED(CA##CB##NA##NB, CA, CB, NA, NB)
+
+#define  FMT_ONE_1_NAMED(_name, CA, NA)\
+    { .fourcc = DRM_FORMAT_##_name,\
+      .bpp = (NA),\
+      .bit_depth = NA,\
+      .plane_count = 1,\
+      .is_yuv = CTST_##CA,\
+      .chans = C_444,\
+      .planes = {{\
+            .bpg = (NA) / 8,\
+            .xdiv = 1, .ydiv = 1,\
+            .pels = {PEL(CA, NA, 0)}}},\
+      .chroma_siting = SITING_SY_1,\
+      .name=#_name,\
+    }
+#define  FMT_ONE_1(CA, NA) FMT_ONE_1_NAMED(CA##NA, CA, NA)
+
 #define  FMT_NV_PKHI(_name, CA, CB, CC, bits, _sx, _sy, pk)\
     { .fourcc = DRM_FORMAT_##_name,\
       .bpp = (pk),\
@@ -170,6 +202,14 @@ static
 const
 #endif
 drmu_fmt_info_t format_info[] = {
+    FMT_ONE_1(R, 8),
+    FMT_ONE_1(R, 16),
+
+    FMT_ONE_2(G, R, 8, 8),
+    FMT_ONE_2(G, R, 16, 16),
+    FMT_ONE_2(R, G, 8, 8),
+    FMT_ONE_2(R, G, 16, 16),
+
     FMT_ONE_4(X, R, G, B, 1, 5, 5, 5),
     FMT_ONE_4(X, B, G, R, 1, 5, 5, 5),
     FMT_ONE_4(R, G, B, X, 5, 5, 5, 1),
