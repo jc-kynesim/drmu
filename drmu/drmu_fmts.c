@@ -465,6 +465,18 @@ drmu_fmt_info_find_name(const char * const name)
     return NULL;
 }
 
+bool
+drmu_fmt_info_plane_is_similar(const drmu_fmt_info_t * const fmt_a, const unsigned int plane_a,
+                               const drmu_fmt_info_t * const fmt_b, const unsigned int plane_b)
+{
+    if (fmt_a == NULL || fmt_b == NULL ||
+        fmt_a->plane_count <= plane_a || fmt_b->plane_count <= plane_b)
+        return false;
+
+    // Assume that a simple group size test suffices
+    return fmt_a->planes[plane_a].bpg == fmt_b->planes[plane_b].bpg;
+}
+
 unsigned int
 drmu_fmt_info_bit_depth(const drmu_fmt_info_t * const fmt_info)
 {

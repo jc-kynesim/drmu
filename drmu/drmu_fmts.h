@@ -59,6 +59,12 @@ unsigned int drmu_fmt_info_wdiv(const drmu_fmt_info_t * const fmt_info, const un
 unsigned int drmu_fmt_info_hdiv(const drmu_fmt_info_t * const fmt_info, const unsigned int plane_n);
 drmu_chroma_siting_t drmu_fmt_info_chroma_siting(const drmu_fmt_info_t * const fmt_info);
 
+// Test if a plane of two format are similar
+// Intended to check if a format that has got split into multiple e.g. R8, GR88
+// planes matches our expected format
+bool drmu_fmt_info_plane_is_similar(const drmu_fmt_info_t * const fmt_a, const unsigned int plane_a,
+                                    const drmu_fmt_info_t * const fmt_b, const unsigned int plane_b);
+
 #ifdef __cplusplus
 }
 #endif
