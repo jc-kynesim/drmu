@@ -1400,7 +1400,8 @@ drmu_fb_int_make(drmu_fb_t *const dfb)
                      dfb->fb.modifier[0] == DRM_FORMAT_MOD_LINEAR) ? 0 : DRM_MODE_FB_MODIFIERS;
 
     if ((rv = drmu_ioctl(du, DRM_IOCTL_MODE_ADDFB2, &dfb->fb)) != 0)
-        drmu_err(du, "AddFB2 failed: %s", strerror(-rv));
+        drmu_err(du, "AddFB2 failed fmt %s/%#"PRIx64": %s",
+                 drmu_log_fourcc(dfb->fb.pixel_format), (uint64_t)dfb->fb.modifier[0], strerror(-rv));
     return rv;
 }
 
