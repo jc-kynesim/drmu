@@ -9,8 +9,10 @@
 #include <math.h>
 #include <libdrm/drm_mode.h>
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/mastering_display_metadata.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 
 static const struct {
@@ -57,6 +59,14 @@ static const struct {
     { AV_PIX_FMT_YUYV422,  DRM_FORMAT_YUYV,    DRM_FORMAT_MOD_LINEAR },
     { AV_PIX_FMT_YVYU422,  DRM_FORMAT_YVYU,    DRM_FORMAT_MOD_LINEAR },
     { AV_PIX_FMT_UYVY422,  DRM_FORMAT_UYVY,    DRM_FORMAT_MOD_LINEAR },
+    // 10-bit YUV 4:2:0.
+    { AV_PIX_FMT_P010LE,   DRM_FORMAT_P010,    DRM_FORMAT_MOD_LINEAR },
+    // 12 & 16-bit YUV 4:2:0.
+#ifdef AV_PIX_FMT_P012
+    { AV_PIX_FMT_P012LE,   DRM_FORMAT_P012,    DRM_FORMAT_MOD_LINEAR },
+#endif
+    { AV_PIX_FMT_P016LE,   DRM_FORMAT_P016,    DRM_FORMAT_MOD_LINEAR },
+    // Finish
     { AV_PIX_FMT_NONE,     0,                  DRM_FORMAT_MOD_INVALID }
 };
 
@@ -72,7 +82,6 @@ drmu_av_fmt_to_drm(enum AVPixelFormat pixfmt, uint64_t * pMod)
         *pMod = fmt_table[i].mod;
     return fmt_table[i].drm_format;
 }
-
 
 typedef struct fb_aux_buf_s {
     AVBufferRef * buf;
@@ -369,11 +378,13 @@ drmu_av_fb_frame_metadata_set(drmu_fb_t * const dfb, const AVFrame * const frame
 drmu_fb_t *
 drmu_fb_av_new_frame_attach(drmu_env_t * const du, AVFrame * const frame)
 {
-    int i;
+    int i, j;
+    unsigned int n_planes;
+    uint32_t drm_format;
     drmu_fb_t * const dfb = drmu_fb_int_alloc(du);
     const AVDRMFrameDescriptor * const desc = (const AVDRMFrameDescriptor *)frame->data[0];
-    const AVDRMLayerDescriptor * layer;
     fb_aux_buf_t * aux = NULL;
+    const drmu_fmt_info_t * fi = NULL;
 
     if (dfb == NULL) {
         drmu_err(du, "%s: Alloc failure", __func__);
@@ -384,34 +395,77 @@ drmu_fb_av_new_frame_attach(drmu_env_t * const du, AVFrame * const frame)
         drmu_err(du, "%s: Missing descriptor", __func__);
         goto fail;
     }
-    // We only support a single layer (containing all the planes) - that is
-    // what everything we expect to see produces. Multi-layer descriptors
-    // (e.g. VAAPI separate layers) have a format per layer which we can't
-    // turn into a single fb format.
-    if (desc->nb_objects < 1 || desc->nb_objects > 4 || desc->nb_layers != 1) {
+    if (desc->nb_objects < 1 || desc->nb_objects > 4 ||
+        desc->nb_layers < 1 || desc->nb_layers > 4) {
         drmu_err(du, "%s: Unsupported descriptor: objects=%d, layers=%d", __func__,
                  desc->nb_objects, desc->nb_layers);
         goto fail;
     }
-    layer = desc->layers + 0;
+
+    // Most things produce a single layer containing all the planes, but
+    // e.g. VAAPI produces a layer per plane, each with its own single-plane
+    // format. Treat the planes of all the layers as the planes of one fb.
+    if (desc->nb_layers == 1) {
+        drm_format = desc->layers[0].format;
+    }
+    else {
+        const enum AVPixelFormat sw_fmt = frame->hw_frames_ctx == NULL ? AV_PIX_FMT_NONE :
+                ((const AVHWFramesContext *)frame->hw_frames_ctx->data)->sw_format;
+
+        if ((fi = drmu_fmt_info_find_fmt(drmu_av_fmt_to_drm(sw_fmt, NULL))) == NULL) {
+            const char * const sw_name = av_get_pix_fmt_name(sw_fmt);
+            drmu_err(du, "%s: Unsupported %d layer descriptor: sw_fmt=%d (%s), [0]=%s, [1]=%s", __func__,
+                     desc->nb_layers, sw_fmt, sw_name == NULL ? "none" : sw_name,
+                     drmu_log_fourcc(desc->layers[0].format), drmu_log_fourcc(desc->layers[1].format));
+            goto fail;
+        }
+        drm_format = drmu_fmt_info_fourcc(fi);
+    }
 
     // Check that we don't overflow our (or DRMs) plane arrays and that
     // the planes reference objects that exist
-    if (layer->nb_planes < 1 || layer->nb_planes > 4) {
-        drmu_err(du, "%s: Bad descriptor: planes=%d", __func__, layer->nb_planes);
-        goto fail;
-    }
-    for (i = 0; i < layer->nb_planes; ++i)
-    {
-        const int obj_idx = layer->planes[i].object_index;
-        if (obj_idx < 0 || obj_idx >= desc->nb_objects) {
-            drmu_err(du, "%s: Bad descriptor: bad object index %d", __func__, obj_idx);
+    n_planes = 0;
+    for (i = 0; i < desc->nb_layers; ++i) {
+        const AVDRMLayerDescriptor * const layer = desc->layers + i;
+        const drmu_fmt_info_t * const fi_layer = drmu_fmt_info_find_fmt(layer->format);
+
+        if (layer->nb_planes < 1 || layer->nb_planes > 4 - (int)n_planes) {
+            drmu_err(du, "%s: Bad descriptor: layer %d planes=%d (total %u)", __func__,
+                     i, layer->nb_planes, n_planes);
             goto fail;
         }
+        for (j = 0; j < layer->nb_planes; ++j) {
+            const int obj_idx = layer->planes[j].object_index;
+            if (obj_idx < 0 || obj_idx >= desc->nb_objects) {
+                drmu_err(du, "%s: Bad descriptor: bad object index %d", __func__, obj_idx);
+                goto fail;
+            }
+            // If multi-layer then the only reason we trust the layout is
+            // that every layer plane matches the corresponding plane of fi
+            if (fi != NULL) {
+                if (fi_layer == NULL) {
+                    drmu_err(du, "%s: Layer %d format %s unknown", __func__, i,
+                             drmu_log_fourcc(layer->format));
+                    goto fail;
+                }
+                if (!drmu_fmt_info_plane_is_similar(fi, n_planes + j, fi_layer, j)) {
+                    drmu_err(du, "%s: Layer %d (%s) plane %d mismatch with %s plane %u", __func__,
+                             i, drmu_log_fourcc(layer->format), j,
+                             drmu_log_fourcc(drm_format), n_planes + j);
+                    goto fail;
+                }
+            }
+        }
+        n_planes += layer->nb_planes;
+    }
+    if (fi != NULL && n_planes != drmu_fmt_info_plane_count(fi)) {
+        drmu_err(du, "%s: Descriptor has %u planes, %s needs %u", __func__,
+                 n_planes, drmu_log_fourcc(drm_format), drmu_fmt_info_plane_count(fi));
+        goto fail;
     }
 
     drmu_fb_int_fmt_size_set(dfb,
-                             layer->format,
+                             drm_format,
                              frame->width,
                              frame->height,
                              (drmu_rect_t){
@@ -437,12 +491,16 @@ drmu_fb_av_new_frame_attach(drmu_env_t * const du, AVFrame * const frame)
         drmu_fb_int_bo_set(dfb, i, bo);
     }
 
-    for (i = 0; i < layer->nb_planes; ++i)
-    {
-        const AVDRMPlaneDescriptor *const p = layer->planes + i;
-        const AVDRMObjectDescriptor *const obj = desc->objects + p->object_index;
+    n_planes = 0;
+    for (i = 0; i < desc->nb_layers; ++i) {
+        const AVDRMLayerDescriptor * const layer = desc->layers + i;
 
-        drmu_fb_int_layer_mod_set(dfb, i, p->object_index, p->pitch, p->offset, obj->format_modifier);
+        for (j = 0; j < layer->nb_planes; ++j, ++n_planes) {
+            const AVDRMPlaneDescriptor *const p = layer->planes + j;
+            const AVDRMObjectDescriptor *const obj = desc->objects + p->object_index;
+
+            drmu_fb_int_layer_mod_set(dfb, n_planes, p->object_index, p->pitch, p->offset, obj->format_modifier);
+        }
     }
 
     if (drmu_fb_int_make(dfb) != 0)
