@@ -259,6 +259,7 @@ void usage()
 "              [--deinterlace] [--pace-input <hz>] [--modeset]\n"
 "              [--pace-output pts|free|vsync] [--low-delay]\n"
 "              [--player-log quiet|error|info|versbose|debug|trace]\n"
+"              [--hwdev <device_type>[,<device_type>...]]\n"
 "              <input file> [<input_file> ...]\n"
 "\n"
 "The --tile option will tile the video windows, if unset then playlist1 and\n"
@@ -269,6 +270,9 @@ void usage()
 "\n"
 "--low-delay   set the AVCodecContext low_delay flag, this may have some or no\n"
 "              effect depending on codec.\n"
+"--hwdev       comma separated list of ffmpeg hw device types to try in order\n"
+"              (default drm) e.g. drm,vaapi. Falls back to s/w decode if none\n"
+"              work.\n"
 "--pace-output pts is the default and paces output to PTS\n"
 "              vsync outputs one frame per vsync\n"
 "              free outputs frames as fast as they are decoded\n"
@@ -368,6 +372,13 @@ int main(int argc, char *argv[])
                 pl->frame_count = strtol(*a, &e, 0);
                 if (*e != 0)
                     usage();
+                --n;
+                ++a;
+            }
+            else if (strcmp(arg, "--hwdev") == 0) {
+                if (n == 0)
+                    usage();
+                pl->hwdev = *a;
                 --n;
                 ++a;
             }
