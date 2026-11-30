@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <libavcodec/avcodec.h>
@@ -78,10 +79,14 @@ display_wait(display_wait_t * const dw, const AVFrame * const frame, const AVRat
         usleep(delta);
 }
 
+#define PLAYER_HWDEV_MAX 8
+
 typedef struct player_env_s {
     drmprime_video_env_t * dve;
     drmprime_out_env_t * dpo;
-    enum AVHWDeviceType hwdev_type;
+    // H/w device types to try in order, s/w decode if none work
+    unsigned int hwdev_n;
+    enum AVHWDeviceType hwdev_types[PLAYER_HWDEV_MAX];
     AVFormatContext * input_ctx;
 #if LIBAVFORMAT_VERSION_MAJOR >= 59
     const AVCodec *decoder;
@@ -110,18 +115,31 @@ typedef struct player_env_s {
     bool low_delay;
 } player_env_t;
 
-static int hw_decoder_init(AVCodecContext *ctx, const enum AVHWDeviceType type)
+static int hw_decoder_init(player_env_t * const pe, AVCodecContext *ctx, const enum AVHWDeviceType type)
 {
     int err = 0;
 
     ctx->hw_frames_ctx = NULL;
     // ctx->hw_device_ctx gets freed when we call avcodec_free_context
-    if ((err = av_hwdevice_ctx_create(&ctx->hw_device_ctx, type,
-                                      NULL, NULL, 0)) < 0) {
-        fprintf(stderr, "Failed to create specified HW device.\n");
-        return err;
+    if (type == AV_HWDEVICE_TYPE_VAAPI) {
+        // Derive VAAPI from our DRM fd so that (a) we decode on the same
+        // device we display on and (b) drmprime_out can derive a DRM frames
+        // ctx from the VAAPI one for mapping
+        AVBufferRef * drm_dev = drmprime_out_hwdevice_drm_new(pe->dpo);
+        if (drm_dev == NULL) {
+            fprintf(stderr, "Failed to create DRM HW device\n");
+            return AVERROR(ENOMEM);
+        }
+        err = av_hwdevice_ctx_create_derived(&ctx->hw_device_ctx, type, drm_dev, 0);
+        av_buffer_unref(&drm_dev);  // Derived device holds its own ref
+    }
+    else {
+        err = av_hwdevice_ctx_create(&ctx->hw_device_ctx, type, NULL, NULL, 0);
     }
 
+    if (err < 0)
+        fprintf(stderr, "Failed to create specified HW device (%s): %s\n",
+                av_hwdevice_get_type_name(type), av_err2str(err));
     return err;
 }
 
@@ -552,7 +570,14 @@ static int player_get_buffer2(struct AVCodecContext *s, struct AVFrame *frame, i
 int
 player_open_file(player_env_t * const pe, const char * const fname)
 {
-    bool try_hw = true;
+    unsigned int hw_n = 0;  // Index of h/w device being tried
+    bool try_hw;
+    enum AVHWDeviceType hwdev_type;
+#if LIBAVFORMAT_VERSION_MAJOR >= 59
+    const AVCodec *base_decoder = NULL;
+#else
+    AVCodec *base_decoder = NULL;
+#endif
     AVStream *video = NULL;
     int ret;
 
@@ -569,115 +594,158 @@ player_open_file(player_env_t * const pe, const char * const fname)
         return -1;
     }
 
-retry_hw:
     /* find the video stream information */
-    ret = av_find_best_stream(pe->input_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, &pe->decoder, 0);
+    ret = av_find_best_stream(pe->input_ctx, AVMEDIA_TYPE_VIDEO, -1, -1, &base_decoder, 0);
     if (ret < 0) {
         fprintf(stderr, "Cannot find a video stream in the input file\n");
         return -1;
     }
     pe->video_stream = ret;
 
-    pe->hw_pix_fmt = AV_PIX_FMT_NONE;
-    if (!try_hw) {
-        /* Nothing */
-    }
-    else if (pe->decoder->id == AV_CODEC_ID_H264) {
-        if ((pe->decoder = avcodec_find_decoder_by_name("h264_v4l2m2m")) == NULL)
-            fprintf(stderr, "Cannot find the h264 v4l2m2m decoder\n");
-        else
-            pe->hw_pix_fmt = AV_PIX_FMT_DRM_PRIME;
-    }
-    else {
-        unsigned int i;
+    for (hw_n = 0;; ++hw_n) {
+        // Each attempt starts from the stream's own decoder (the h264 case
+        // below may have replaced it with h264_v4l2m2m)
+        pe->decoder = base_decoder;
+        try_hw = hw_n < pe->hwdev_n;
+        hwdev_type = try_hw ? pe->hwdev_types[hw_n] : AV_HWDEVICE_TYPE_NONE;
 
-        for (i = 0;; i++) {
-            const AVCodecHWConfig *config = avcodec_get_hw_config(pe->decoder, i);
-            if (!config) {
-                fprintf(stderr, "Decoder %s does not support device type %s.\n",
-                        pe->decoder->name, av_hwdevice_get_type_name(pe->hwdev_type));
-                break;
-            }
-            if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_INTERNAL) ||
-                (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX &&
-                 config->device_type == pe->hwdev_type)) {
-                pe->hw_pix_fmt = config->pix_fmt;
-                break;
+        printf("Trying %s\n", try_hw ? av_hwdevice_get_type_name(pe->hwdev_types[hw_n]) : "s/w");
+
+        pe->hw_pix_fmt = AV_PIX_FMT_NONE;
+        if (!try_hw) {
+            /* Nothing */
+        }
+        else if (pe->decoder->id == AV_CODEC_ID_H264 && hwdev_type == AV_HWDEVICE_TYPE_DRM) {
+            if ((pe->decoder = avcodec_find_decoder_by_name("h264_v4l2m2m")) == NULL)
+                fprintf(stderr, "Cannot find the h264 v4l2m2m decoder\n");
+            else
+                pe->hw_pix_fmt = AV_PIX_FMT_DRM_PRIME;
+        }
+        else {
+            unsigned int i;
+
+            for (i = 0;; i++) {
+                const AVCodecHWConfig *config = avcodec_get_hw_config(pe->decoder, i);
+                if (!config) {
+                    fprintf(stderr, "Decoder %s does not support device type %s.\n",
+                            pe->decoder->name, av_hwdevice_get_type_name(hwdev_type));
+                    break;
+                }
+                if ((config->methods & AV_CODEC_HW_CONFIG_METHOD_INTERNAL) ||
+                    (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX &&
+                     config->device_type == hwdev_type)) {
+                    pe->hw_pix_fmt = config->pix_fmt;
+                    break;
+                }
             }
         }
-    }
 
-    if (pe->hw_pix_fmt == AV_PIX_FMT_NONE && try_hw) {
-        fprintf(stderr, "No h/w format found - trying s/w\n");
-        try_hw = false;
-    }
+        if (pe->hw_pix_fmt == AV_PIX_FMT_NONE && try_hw) {
+            fprintf(stderr, "No h/w format found for %s\n", av_hwdevice_get_type_name(hwdev_type));
+            continue;
+        }
 
-    if (!(pe->decoder_ctx = avcodec_alloc_context3(pe->decoder)))
-        return AVERROR(ENOMEM);
+        if (!(pe->decoder_ctx = avcodec_alloc_context3(pe->decoder)))
+            return AVERROR(ENOMEM);
 
-    video = pe->input_ctx->streams[pe->video_stream];
-    if (avcodec_parameters_to_context(pe->decoder_ctx, video->codecpar) < 0)
-        return -1;
-
-    if (pe->low_delay)
-        pe->decoder_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-
-    pe->decoder_ctx->opaque = pe;
-    if (try_hw) {
-        pe->decoder_ctx->get_format = get_hw_format;
-
-        if (hw_decoder_init(pe->decoder_ctx, pe->hwdev_type) < 0)
+        video = pe->input_ctx->streams[pe->video_stream];
+        if (avcodec_parameters_to_context(pe->decoder_ctx, video->codecpar) < 0)
             return -1;
 
-        pe->decoder_ctx->pix_fmt = AV_PIX_FMT_DRM_PRIME;
-        pe->decoder_ctx->sw_pix_fmt = AV_PIX_FMT_NONE;
-        pe->decoder_ctx->thread_count = 3;
-    }
-    else {
-        pe->decoder_ctx->get_buffer2 = player_get_buffer2;
-        pe->decoder_ctx->thread_count = 0; // FFmpeg will pick a default
-    }
-    // Pick any threading method
-    pe->decoder_ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        if (pe->low_delay)
+            pe->decoder_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+
+        pe->decoder_ctx->opaque = pe;
+        if (try_hw) {
+            pe->decoder_ctx->get_format = get_hw_format;
+
+            if (hw_decoder_init(pe, pe->decoder_ctx, hwdev_type) < 0) {
+                avcodec_free_context(&pe->decoder_ctx);
+                printf("H/w decoder init failed for %s\n", av_hwdevice_get_type_name(hwdev_type));
+                continue;
+            }
+
+            pe->decoder_ctx->pix_fmt = pe->hw_pix_fmt;
+            pe->decoder_ctx->sw_pix_fmt = AV_PIX_FMT_NONE;
+            pe->decoder_ctx->thread_count = 3;
+        }
+        else {
+            pe->decoder_ctx->get_buffer2 = player_get_buffer2;
+            pe->decoder_ctx->thread_count = 0; // FFmpeg will pick a default
+        }
+        // Pick any threading method
+        pe->decoder_ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
 
 #if LIBAVCODEC_VERSION_MAJOR < 60
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-    pe->decoder_ctx->thread_safe_callbacks = 1;
+        pe->decoder_ctx->thread_safe_callbacks = 1;
 #pragma GCC diagnostic pop
 #endif
 
-    if (avcodec_open2(pe->decoder_ctx, pe->decoder, NULL) < 0) {
-        if (try_hw) {
-            try_hw = false;
-            avcodec_free_context(&pe->decoder_ctx);
-
-            printf("H/w init failed - trying s/w\n");
-            goto retry_hw;
+        if (avcodec_open2(pe->decoder_ctx, pe->decoder, NULL) < 0) {
+            if (try_hw) {
+                avcodec_free_context(&pe->decoder_ctx);
+                printf("H/w decoder open failed for %s\n", av_hwdevice_get_type_name(hwdev_type));
+                continue;
+            }
+            fprintf(stderr, "Failed to open codec for stream #%u\n", pe->video_stream);
+            return -1;
         }
-        fprintf(stderr, "Failed to open codec for stream #%u\n", pe->video_stream);
-        return -1;
+        break;
     }
 
-    printf("Pixfmt after init: %s / %s\n", av_get_pix_fmt_name(pe->decoder_ctx->pix_fmt), av_get_pix_fmt_name(pe->decoder_ctx->sw_pix_fmt));
+    printf("Decoding with %s (%s): pixfmt after init: %s / %s\n",
+           pe->decoder->name, try_hw ? av_hwdevice_get_type_name(hwdev_type) : "s/w",
+           av_get_pix_fmt_name(pe->decoder_ctx->pix_fmt), av_get_pix_fmt_name(pe->decoder_ctx->sw_pix_fmt));
 
     return 0;
 }
 
+// hwdev is a comma separated list of device types to try in order
+// On error the previous list is left unchanged
 int
 player_set_hwdevice_by_name(player_env_t * const pe, const char * const hwdev)
 {
-    enum AVHWDeviceType type;
-    type = av_hwdevice_find_type_by_name(hwdev);
-    if (type == AV_HWDEVICE_TYPE_NONE) {
-        fprintf(stderr, "Device type %s is not supported.\n", hwdev);
-        fprintf(stderr, "Available device types:");
-        while((type = av_hwdevice_iterate_types(type)) != AV_HWDEVICE_TYPE_NONE)
-            fprintf(stderr, " %s", av_hwdevice_get_type_name(type));
-        fprintf(stderr, "\n");
-        return -1;
+    enum AVHWDeviceType types[PLAYER_HWDEV_MAX];
+    unsigned int n = 0;
+    const char * p = hwdev;
+
+    for (;;) {
+        const char * const comma = strchr(p, ',');
+        const char * const e = comma != NULL ? comma : p + strlen(p);
+        const size_t len = e - p;
+        char name[64];
+        enum AVHWDeviceType type;
+
+        if (len == 0 || len >= sizeof(name)) {
+            fprintf(stderr, "Bad device list '%s'\n", hwdev);
+            return -1;
+        }
+        if (n >= PLAYER_HWDEV_MAX) {
+            fprintf(stderr, "Too many devices in '%s' (max %d)\n", hwdev, PLAYER_HWDEV_MAX);
+            return -1;
+        }
+        memcpy(name, p, len);
+        name[len] = '\0';
+
+        if ((type = av_hwdevice_find_type_by_name(name)) == AV_HWDEVICE_TYPE_NONE) {
+            fprintf(stderr, "Device type %s is not supported.\n", name);
+            fprintf(stderr, "Available device types:");
+            while((type = av_hwdevice_iterate_types(type)) != AV_HWDEVICE_TYPE_NONE)
+                fprintf(stderr, " %s", av_hwdevice_get_type_name(type));
+            fprintf(stderr, "\n");
+            return -1;
+        }
+        types[n++] = type;
+
+        if (*e == '\0')
+            break;
+        p = e + 1;
     }
-    pe->hwdev_type = type;
+
+    memcpy(pe->hwdev_types, types, n * sizeof(types[0]));
+    pe->hwdev_n = n;
     return 0;
 }
 

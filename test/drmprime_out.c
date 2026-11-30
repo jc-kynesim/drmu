@@ -25,8 +25,11 @@
 #include "drmprime_out.h"
 
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <pthread.h>
@@ -37,6 +40,7 @@
 #include "libavutil/frame.h"
 #include "libavcodec/avcodec.h"
 #include "libavutil/hwcontext.h"
+#include "libavutil/hwcontext_drm.h"
 
 #include "config.h"
 #include "drmu.h"
@@ -262,12 +266,106 @@ struct drmprime_video_env_s
     bool wants_prod;
     bool prod_wait;
     int prod_fd;
+
+    // Non-DRM_PRIME hw frames (e.g. VAAPI) are mapped to DRM_PRIME via a
+    // derived frames ctx. src_frames is a ref to the ctx it was derived from
+    // so we can spot when the decoder changes it.
+    AVBufferRef * src_frames;
+    AVBufferRef * drm_frames;
 };
 
 typedef struct gb2_dmabuf_s
 {
     drmu_fb_t * fb;
 } gb2_dmabuf_t;
+
+static void
+drm_device_free(AVHWDeviceContext * const hwdev)
+{
+    AVDRMDeviceContext * const hwctx = hwdev->hwctx;
+    if (hwctx->fd >= 0)
+        close(hwctx->fd);
+}
+
+// Make a DRM hwdevice from (a dup of) our DRM fd
+AVBufferRef *
+drmprime_out_hwdevice_drm_new(drmprime_out_env_t * const dpo)
+{
+    AVBufferRef * dev_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
+    AVHWDeviceContext * hwdev;
+    AVDRMDeviceContext * hwctx;
+    int rv;
+
+    if (dev_ref == NULL)
+        return NULL;
+    hwdev = (AVHWDeviceContext *)dev_ref->data;
+    hwctx = hwdev->hwctx;
+
+    if ((hwctx->fd = fcntl(drmu_fd(dpo->du), F_DUPFD_CLOEXEC, 0)) == -1) {
+        fprintf(stderr, "%s: Failed to dup DRM fd: %s\n", __func__, strerror(errno));
+        goto fail;
+    }
+    hwdev->free = drm_device_free;
+
+    if ((rv = av_hwdevice_ctx_init(dev_ref)) != 0) {
+        fprintf(stderr, "%s: Failed to init DRM device: %s\n", __func__, av_err2str(rv));
+        goto fail;
+    }
+    return dev_ref;
+
+fail:
+    av_buffer_unref(&dev_ref);  // Calls drm_device_free if fd set
+    return NULL;
+}
+
+static void
+derived_frames_free(drmprime_video_env_t * const de)
+{
+    av_buffer_unref(&de->drm_frames);
+    av_buffer_unref(&de->src_frames);
+}
+
+// Get (creating if required) a DRM_PRIME frames ctx derived from the frames
+// ctx of src_frame
+static AVBufferRef *
+derived_frames_get(drmprime_video_env_t * const de, const AVFrame * const src_frame)
+{
+    AVBufferRef * drm_dev = NULL;
+    int rv;
+
+    if (src_frame->hw_frames_ctx == NULL) {
+        fprintf(stderr, "%s: Frame (format=%d) has no hw_frames_ctx\n", __func__, src_frame->format);
+        return NULL;
+    }
+
+    if (de->src_frames != NULL && de->src_frames->data == src_frame->hw_frames_ctx->data)
+        return de->drm_frames;
+
+    derived_frames_free(de);
+
+    // libavutil can't derive DRM from VAAPI (DRM has no device_derive) but
+    // this finds the DRM device that VAAPI was derived from (see player.c)
+    if ((rv = av_hwdevice_ctx_create_derived(&drm_dev, AV_HWDEVICE_TYPE_DRM,
+                ((const AVHWFramesContext *)src_frame->hw_frames_ctx->data)->device_ref, 0)) != 0) {
+        fprintf(stderr, "%s: Failed to derive DRM device: %s\n", __func__, av_err2str(rv));
+        return NULL;
+    }
+
+    rv = av_hwframe_ctx_create_derived(&de->drm_frames, AV_PIX_FMT_DRM_PRIME, drm_dev,
+                                       src_frame->hw_frames_ctx, AV_HWFRAME_MAP_READ);
+    av_buffer_unref(&drm_dev);  // Frames ctx holds its own ref
+    if (rv != 0) {
+        fprintf(stderr, "%s: Failed to derive DRM frames ctx: %s\n", __func__, av_err2str(rv));
+        return NULL;
+    }
+
+    if ((de->src_frames = av_buffer_ref(src_frame->hw_frames_ctx)) == NULL) {
+        av_buffer_unref(&de->drm_frames);
+        return NULL;
+    }
+
+    return de->drm_frames;
+}
 
 static void
 do_prod(void *v)
@@ -420,7 +518,7 @@ int drmprime_video_display(drmprime_video_env_t *de, struct AVFrame *src_frame)
 {
     bool is_prime;
     drmprime_out_env_t * const dpo = de->dpo;
-    unsigned int rr;
+    struct AVFrame *cpy_frame = NULL;
 
     if ((src_frame->flags & AV_FRAME_FLAG_CORRUPT) != 0) {
         fprintf(stderr, "Discard corrupt frame: fmt=%d, ts=%" PRId64 "\n", src_frame->format, src_frame->pts);
@@ -432,9 +530,28 @@ int drmprime_video_display(drmprime_video_env_t *de, struct AVFrame *src_frame)
     } else if (src_frame->opaque == de) {
         is_prime = false;
     }
+    else if (src_frame->format == AV_PIX_FMT_VAAPI) {
+        AVBufferRef * const drm_frames = derived_frames_get(de, src_frame);
+
+        if (drm_frames == NULL)
+            goto fail;
+        if ((cpy_frame = av_frame_alloc()) == NULL)
+            goto fail;
+        cpy_frame->format = AV_PIX_FMT_DRM_PRIME;
+        if ((cpy_frame->hw_frames_ctx = av_buffer_ref(drm_frames)) == NULL)
+            goto fail;
+        if (av_hwframe_map(cpy_frame, src_frame, AV_HWFRAME_MAP_READ) != 0) {
+            fprintf(stderr, "Failed to map frame (format=%d) to DRM_PRIME\n", src_frame->format);
+            goto fail;
+        }
+        // Map doesn't copy props (crop, side data etc.)
+        av_frame_copy_props(cpy_frame, src_frame);
+        src_frame = cpy_frame;
+        is_prime = true;
+    }
     else {
-        fprintf(stderr, "Frame (format=%d) not DRM_PRiME & frame->opaque not ours\n", src_frame->format);
-        return AVERROR(EINVAL);
+        fprintf(stderr, "Frame (format=%d) not DRM_PRIME & frame->opaque not ours\n", src_frame->format);
+        goto fail;
     }
 
     if (de->prod_wait) {
@@ -451,6 +568,7 @@ int drmprime_video_display(drmprime_video_env_t *de, struct AVFrame *src_frame)
 
     {
         drmu_env_t * const du = de->du;
+        unsigned int rr;
         drmu_fb_t * dfb = is_prime ?
             drmu_fb_av_new_frame_attach(du, src_frame) :
             drmu_fb_ref(((gb2_dmabuf_t *)src_frame->buf[0]->data)->fb);
@@ -458,7 +576,7 @@ int drmprime_video_display(drmprime_video_env_t *de, struct AVFrame *src_frame)
 
         if (dfb == NULL) {
             fprintf(stderr, "Failed to get DRM frame from AVFrame\n");
-            return AVERROR(EINVAL);
+            goto fail;
         }
 
         drmu_fb_write_end(dfb); // Needed for mapped dmabufs, noop otherwise
@@ -503,7 +621,7 @@ int drmprime_video_display(drmprime_video_env_t *de, struct AVFrame *src_frame)
             if (dpo->wbe == NULL) {
                 if ((dpo->wbe = drmu_writeback_env_new(du)) == NULL) {
                     fprintf(stderr, "Failed to create writeback env\n");
-                    return -1;
+                    goto fail;
                 }
             }
             pthread_mutex_unlock(&dpo->lock);
@@ -512,25 +630,25 @@ int drmprime_video_display(drmprime_video_env_t *de, struct AVFrame *src_frame)
                 unsigned int plane_type = de->zpos == 0 ? DRMU_PLANE_TYPE_PRIMARY : DRMU_PLANE_TYPE_OVERLAY;
                 if ((de->wbq = drmu_writeback_fb_new(dpo->wbe, de->pic_pool)) == NULL) {
                     fprintf(stderr, "Failed to get queue for writeback\n");
-                    return -1;
+                    goto fail;
                 }
                 // dp is display plane
                 if ((de->dp = drmu_writeback_env_fmt_plane(dpo->wbe, de->dout, plane_type, &dpo->xfmt)) == NULL) {
                     fprintf(stderr, "Failed to get plane for writeback\n");
-                    return -1;
+                    goto fail;
                 }
             }
 
             if ((fe = frame_env_new(de, de->vid_rect)) == NULL) {
                 fprintf(stderr, "Failed to alloc frame_env\n");
-                return -ENOMEM;
+                goto fail;
             }
 
             rv = drmu_writeback_fb_queue(de->wbq, rs, de->rotation, dpo->xfmt, writeback_fb_done_cb, fe, dfb);
             drmu_fb_unref(&dfb);
             if (rv != 0) {
                 fprintf(stderr, "Writeback FB Q fail\n");
-                return rv;
+                goto fail;
             }
         }
         else {
@@ -544,7 +662,7 @@ int drmprime_video_display(drmprime_video_env_t *de, struct AVFrame *src_frame)
                 if (!de->dp) {
                     fprintf(stderr, "Failed to find plane for pixel format %s mod %#" PRIx64 "\n", drmu_log_fourcc(drmu_fb_pixel_format(dfb)), drmu_fb_modifier(dfb, 0));
                     drmu_atomic_unref(&da);
-                    return AVERROR(EINVAL);
+                    goto fail;
                 }
             }
 
@@ -563,7 +681,12 @@ int drmprime_video_display(drmprime_video_env_t *de, struct AVFrame *src_frame)
         }
     }
 
+    av_frame_free(&cpy_frame);
     return 0;
+
+fail:
+    av_frame_free(&cpy_frame);
+    return AVERROR(EINVAL);
 }
 
 int drmprime_video_modeset(drmprime_video_env_t * de, int w, int h, const AVRational rate)
@@ -639,6 +762,7 @@ drmprime_video_set_sync(drmprime_video_env_t *de, const bool wants_prod)
 void drmprime_video_delete(drmprime_video_env_t *de)
 {
     drmu_pool_kill(&de->pic_pool);
+    derived_frames_free(de);
 
     drmu_writeback_fb_unref(&de->wbq);
     drmu_plane_unref(&de->dp);
@@ -667,6 +791,12 @@ drmprime_video_env_t* drmprime_video_new(drmprime_out_env_t * const dpo)
     }
 
     if ((de->pic_pool = drmu_pool_new_dmabuf_video(de->du, 32)) == NULL) {
+        if ((de->pic_pool = drmu_pool_new_dumb(de->du, 32)) != NULL) {
+            printf("Using dumb buffer pool\n");
+        }
+    }
+
+    if (de->pic_pool == NULL) {
         fprintf(stderr, "Failed to get dmabuf pool\n");
         goto fail;
     }

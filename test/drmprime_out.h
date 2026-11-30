@@ -19,6 +19,7 @@ typedef struct drmu_output_s drmu_output_t;
 
 struct AVFrame;
 struct AVCodecContext;
+struct AVBufferRef;
 
 int drmprime_video_get_buffer2(drmprime_video_env_t * const dve, struct AVCodecContext *s, struct AVFrame *frame, int flags);
 int drmprime_video_display(drmprime_video_env_t * dve, struct AVFrame * frame);
@@ -39,6 +40,9 @@ void drmprime_out_delete(drmprime_out_env_t * dpo);
 drmprime_out_env_t * drmprime_out_new();
 drmprime_out_env_t * drmprime_out_new_fd(int fd);
 drmu_output_t * drmprime_out_drmu_output(drmprime_out_env_t * const dpo);
+// Create an AV_HWDEVICE_TYPE_DRM device ctx on (a dup of) our DRM fd
+// Suitable for deriving other (e.g. VAAPI) devices from
+struct AVBufferRef * drmprime_out_hwdevice_drm_new(drmprime_out_env_t * const dpo);
 
 void drmprime_out_runticker_start(drmprime_out_env_t * const dpo, const char * const ticker_text);
 void drmprime_out_runticker_stop(drmprime_out_env_t * const dpo);
