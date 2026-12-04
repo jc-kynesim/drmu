@@ -45,7 +45,12 @@
 
 #define PEL(_C, _bits, _off) {.chan = CHAN_##_C, .bits = _bits, .off = _off}
 
-#define FMT_ONE_422_NAMED_PKLO(_name, CA, CB, CC, CD, bits, pk)\
+// All these macros have the channels with CA in gthe low bits
+// Beware that drm fourcc bit descriptions are high bit first
+// so whilst CA,CB... follow the normal naming order for the #defines
+// they need to be inverted if reading the bit descriptions.
+
+#define FMT_ONE_422_NAMED_PKHI(_name, CA, CB, CC, CD, bits, pk)\
     { .fourcc = DRM_FORMAT_##_name,\
       .bpp = (pk) * 4,\
       .bit_depth = (bits),\
@@ -55,11 +60,13 @@
       .planes = {{\
             .bpg = ((pk) / 8) * 4,\
             .xdiv = 2, .ydiv = 1,\
-            .pels = {PEL(CA, bits, 0), PEL(CB, bits, (pk)), PEL(CC, bits, (pk) * 2), PEL(CD, bits, (pk) * 3)}}},\
+            .pels = {PEL(CA, (bits), (pk) - (bits)), PEL(CB, (bits), (pk) * 2 - (bits)),\
+                     PEL(CC, (bits), (pk) * 3 - (bits)), PEL(CD, (bits), (pk) * 4 - (bits))}}},\
       .chroma_siting = SITING_SY_1,\
       .name=#_name,\
     }
-#define FMT_ONE_422(CA, CB, CC, CD, bits) FMT_ONE_422_NAMED_PKLO(CA##CB##CC##CD, CA, CB, CC, CD, bits, ((bits + 7) & ~7))
+#define FMT_ONE_422_NAMED(_name, CA, CB, CC, CD, bits) FMT_ONE_422_NAMED_PKHI(_name, CA, CB, CC, CD, bits, ((bits) + 7) & ~7)
+#define FMT_ONE_422(CA, CB, CC, CD, bits) FMT_ONE_422_NAMED(CA##CB##CC##CD, CA, CB, CC, CD, bits)
 
 #define  FMT_ONE_4_NAMED(_name, CA, CB, CC, CD, NA, NB, NC, ND)\
     { .fourcc = DRM_FORMAT_##_name,\
@@ -312,6 +319,10 @@ drmu_fmt_info_t format_info[] = {
     FMT_ONE_422(Y, V, Y, U, 8),
     FMT_ONE_422(V, Y, U, Y, 8),
     FMT_ONE_422(U, Y, V, Y, 8),
+
+    FMT_ONE_422_NAMED(Y210, Y, U, Y, V, 10),
+    FMT_ONE_422_NAMED(Y212, Y, U, Y, V, 12),
+    FMT_ONE_422_NAMED(Y216, Y, U, Y, V, 16),
 
     { .fourcc = DRM_FORMAT_P030,\
       .bpp = 32,\
