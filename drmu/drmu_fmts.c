@@ -47,14 +47,14 @@
 
 #define FMT_ONE_422_NAMED_PKLO(_name, CA, CB, CC, CD, bits, pk)\
     { .fourcc = DRM_FORMAT_##_name,\
-      .bpp = (pk) * 2,\
+      .bpp = (pk) * 4,\
       .bit_depth = (bits),\
       .plane_count = 1,\
       .is_yuv = 1,\
       .chans = C_422,\
       .planes = {{\
             .bpg = ((pk) / 8) * 4,\
-            .xdiv = 1, .ydiv = 1,\
+            .xdiv = 2, .ydiv = 1,\
             .pels = {PEL(CA, bits, 0), PEL(CB, bits, (pk)), PEL(CC, bits, (pk) * 2), PEL(CD, bits, (pk) * 3)}}},\
       .chroma_siting = SITING_SY_1,\
       .name=#_name,\

@@ -33,9 +33,9 @@ next_rand(void)
  * How many groups per row does plane16_to_generic fill from real plane16 data
  * (as opposed to the out-of-bounds grey substitute value)?
  *
- * For most formats this equals the total group count.  It differs for packed
- * 4:2:2 formats such as YUYV where xdiv=1 but each group contains two Y
- * samples, so only the first ceil(w/2) groups carry real data.
+ * For most formats this equals the total group count.  It can differ where
+ * a group spans more than one pixel (e.g. YUYV xdiv=2, P030 xdiv=3) and w is
+ * not a multiple of the group width, so the last group is partly padding.
  *
  * For each channel c we compute:
  *   advance[c] = chans[c].sx * (number of pels of channel c in the group)
@@ -176,7 +176,7 @@ static const uint32_t test_fmts[] = {
     DRM_FORMAT_XRGB2101010,     /* CHAN_X 2-bit */
     /* packed YUV */
     DRM_FORMAT_AYUV,
-    DRM_FORMAT_YUYV,            /* packed 4:2:2: only first w/2 groups are real */
+    DRM_FORMAT_YUYV,            /* packed 4:2:2: xdiv=2 */
     DRM_FORMAT_UYVY,
     /* semi-planar */
     DRM_FORMAT_NV12,            /* 4:2:0 */
