@@ -99,7 +99,7 @@ plane16_to_generic(
                         tx[c] += px->chans[c].sx;
                     }
                     else if (c == 4) {
-                        a |= (0xffff >> (16 - p->bits)) << p->off;
+                        a |= (uint64_t)(0xffff >> (16 - p->bits)) << p->off;
                     }
                 }
 

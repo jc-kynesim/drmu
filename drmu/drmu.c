@@ -2135,6 +2135,7 @@ fb_alloc_bo_alloc_buf(void * env, unsigned int bpp, unsigned int * pWidth, unsig
 {
     drmu_env_t * du = env;
     fb_alloc_bo_buf_t * const abuf = calloc(1, sizeof(*abuf));
+    unsigned int wdiv = 1;
     struct drm_mode_create_dumb dumb = {
         .bpp    = bpp,
         .width  = *pWidth,
@@ -2144,10 +2145,17 @@ fb_alloc_bo_alloc_buf(void * env, unsigned int bpp, unsigned int * pWidth, unsig
     if (abuf == NULL)
         goto fail;
 
+    // 64 BPP isn't always liked so fake 32s
+    if (bpp > 32) {
+        wdiv = 2;
+        dumb.bpp /= wdiv;
+        dumb.width *= wdiv;
+    }
+
     if ((abuf->bo = drmu_bo_new_dumb(du, &dumb)) == NULL)
         goto fail;
 
-    *pWidth  = dumb.width;
+    *pWidth  = dumb.width / wdiv;
     *pHeight = dumb.height;
     *pPitch  = dumb.pitch;
     *pSize   = dumb.size;
