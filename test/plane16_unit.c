@@ -178,6 +178,7 @@ static const uint32_t test_fmts[] = {
     DRM_FORMAT_AYUV,
     DRM_FORMAT_YUYV,            /* packed 4:2:2: xdiv=2 */
     DRM_FORMAT_UYVY,
+    DRM_FORMAT_Y210,
     /* semi-planar */
     DRM_FORMAT_NV12,            /* 4:2:0 */
     DRM_FORMAT_NV16,            /* 4:2:2 */
@@ -190,6 +191,8 @@ static const uint32_t test_fmts[] = {
     DRM_FORMAT_P016,
     /* P030: xdiv=3 (Y) / xdiv=6 (UV), tests multi-pel-per-group path */
     DRM_FORMAT_P030,
+    DRM_FORMAT_XVYU16161616,    /* CHAN_X at bit 48: needs 64-bit shift */
+    DRM_FORMAT_XRGB16161616,
 };
 
 int
