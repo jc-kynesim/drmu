@@ -41,6 +41,7 @@
 #include "libavcodec/avcodec.h"
 #include "libavutil/hwcontext.h"
 #include "libavutil/hwcontext_drm.h"
+#include "libavutil/pixdesc.h"
 
 #include "config.h"
 #include "drmu.h"
@@ -402,8 +403,12 @@ int drmprime_video_get_buffer2(drmprime_video_env_t * const dpo, struct AVCodecC
     gb2_dmabuf_t * gb2;
     (void)flags;
 
+    if (fmt == 0) {
+        av_log(s, AV_LOG_ERROR, "Unknown AV format %d (%s) to DRM\n", frame->format, av_get_pix_fmt_name(frame->format));
+        return AVERROR(EINVAL);
+    }
+
     assert((s->codec->capabilities & AV_CODEC_CAP_DR1) != 0);
-    assert(fmt != 0);
 
     // Alignment logic taken directly from avcodec_default_get_buffer2
     avcodec_align_dimensions2(s, &w, &h, align);
