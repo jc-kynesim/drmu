@@ -543,6 +543,12 @@ unsigned int drmu_plane_rotation_mask(const drmu_plane_t * const dp);
 // Is rot a valid rotation for this plane?
 bool drmu_plane_rotation_valid(const drmu_plane_t * const dp, const unsigned int rot);
 
+// Iterate through all formats and modifiers (will always group modifiers
+// with their format)
+// Set *pIter to 0 at init
+// Returns false when none left
+bool drmu_plane_format_iter(const drmu_plane_t * const dp, uint32_t * const pFormat, uint64_t * const pMod, uint32_t * const pIter);
+
 // Alpha: -1 = no not set, 0 = transparent, 0xffff = opaque
 #define DRMU_PLANE_ALPHA_UNSET                  (-1)
 #define DRMU_PLANE_ALPHA_TRANSPARENT            0

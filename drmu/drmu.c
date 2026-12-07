@@ -3350,6 +3350,37 @@ drmu_plane_rotation_valid(const drmu_plane_t * const dp, const unsigned int rot)
     return drmu_rotation_is_valid(rot) && ((dp->rot_mask >> rot) & 1) != 0;
 }
 
+bool
+drmu_plane_format_iter(const drmu_plane_t * const dp, uint32_t * const pFormat, uint64_t * const pMod, uint32_t * const pIter)
+{
+    const uint8_t * const data = (const uint8_t *)drmu_blob_data(dp->formats_blob);
+    const struct drm_format_modifier * const mods = (const struct drm_format_modifier *)(data + dp->fmts_hdr->modifiers_offset);
+    const uint32_t * const fmts = (const uint32_t *)(data + dp->fmts_hdr->formats_offset);
+    unsigned int fmt_no = *pIter & 0xffff;
+    unsigned int mod_no = *pIter >> 16;
+
+    while (fmt_no < dp->fmts_hdr->count_formats) {
+        while (mod_no < dp->fmts_hdr->count_modifiers) {
+            const struct drm_format_modifier * const mod = mods + mod_no;
+
+            if (fmt_no >= mod->offset && fmt_no < mod->offset + 64 &&
+                ((mod->formats >> (fmt_no - mod->offset)) & 1) != 0) {
+                *pFormat = fmts[fmt_no];
+                *pMod = mods[mod_no].modifier;
+                *pIter = fmt_no | ((mod_no + 1) << 16);
+                return true;
+            }
+            ++mod_no;
+        }
+        mod_no = 0;
+        ++fmt_no;
+    }
+    *pFormat = 0;
+    *pMod = DRM_FORMAT_MOD_INVALID;
+    *pIter = ~(uint32_t)0;
+    return false;
+}
+
 static int
 plane_format_find(const drmu_plane_t * const dp, const uint32_t format)
 {
@@ -3512,6 +3543,36 @@ plane_uninit(drmu_plane_t * const dp)
     drmu_blob_unref(&dp->formats_blob);
 }
 
+static bool
+fmt_blob_verify(const struct drm_format_modifier_blob * hdr, const size_t len)
+{
+    if (hdr == NULL)
+        return false;
+
+    // Not strictly an error but sufficiently implausible to count as one
+    // and these restrictions stop later arith overflow
+    if (hdr->count_formats > 0xffff ||
+        hdr->count_modifiers > 0xffff ||
+        hdr->formats_offset > 0xffff0)
+        return false;
+
+    if (hdr->formats_offset < sizeof(*hdr) ||
+        hdr->count_formats * sizeof(uint32_t) + hdr->formats_offset > len)
+        return false;
+
+    // * Maybe should return true and assume LINEAR only but rest of the code
+    //   doesn't assume that currently - spec is unclear
+    if (hdr->count_modifiers == 0)
+        return false;
+
+    if (hdr->modifiers_offset < sizeof(*hdr) ||
+        hdr->count_modifiers * sizeof(struct drm_format_modifier *) + hdr->modifiers_offset > len)
+        return false;
+
+    // Could check format / modifier overlap but that doesn't cause us to crash
+
+    return true;
+}
 
 static int
 plane_init(drmu_env_t * const du, drmu_plane_t * const dp, const uint32_t plane_id)
@@ -3554,6 +3615,11 @@ plane_init(drmu_env_t * const du, drmu_plane_t * const dp, const uint32_t plane_
         goto fail;
     }
     dp->fmts_hdr = drmu_blob_data(dp->formats_blob);
+
+    if (!fmt_blob_verify(dp->fmts_hdr, drmu_blob_len(dp->formats_blob))) {
+        drmu_err(du, "%s: failed format blob verify", __func__);
+        goto fail;
+    }
 
     if ((dp->fmt_idxs = malloc(sizeof(*dp->fmt_idxs) * dp->fmts_hdr->count_formats)) == NULL)
     {
