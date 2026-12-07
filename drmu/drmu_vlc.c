@@ -10,9 +10,14 @@
 #include "../../codec/avcodec/drm_pic.h"
 #endif
 
+#if HAS_VAAPI
+#include <unistd.h>
+#include <va/va_drmcommon.h>
+#include "../../hw/vaapi/vlc_vaapi.h"
+#endif
+
 #include <errno.h>
 
-#include <vlc/libvlc_version.h>
 #include <libavutil/buffer.h>
 #include <libavutil/hwcontext_drm.h>
 
@@ -26,7 +31,7 @@ pic_fb_delete_cb(void * v)
     fb_aux_pic_t * const aux = v;
     picture_context_t * const ctx = aux->pic_ctx;
 
-#if LIBVLC_VERSION_MAJOR >= 4
+#if HAS_VLC4
     vlc_video_context *vctx = ctx->vctx;
     ctx->destroy(ctx);
     if (vctx)
@@ -284,6 +289,148 @@ drmu_fb_vlc_new_pic_attach(drmu_env_t * const du, picture_t * const pic)
 fail:
     drmu_fb_int_free(dfb);
     return NULL;
+}
+#endif
+
+#if HAS_VAAPI
+static void
+vaapi_desc_close(const VADRMPRIMESurfaceDescriptor * const vdesc)
+{
+    for (unsigned int i = 0; i < vdesc->num_objects && i < ARRAY_SIZE(vdesc->objects); ++i)
+        close(vdesc->objects[i].fd);
+}
+
+// Export a VAAPI surface & import it as an fb
+// Sets everything but metadata and does not call _int_make
+// If pic != NULL then use its cropping otherwise use the whole surface
+static drmu_fb_t *
+fb_vaapi_import(drmu_env_t * const du, VADisplay dpy, const VASurfaceID surface,
+                const picture_t * const pic)
+{
+    drmu_fb_t * const dfb = drmu_fb_int_alloc(du);
+    VADRMPRIMESurfaceDescriptor vdesc = {.num_objects = 0};
+    VAStatus va_rv;
+    unsigned int i;
+
+    if (dfb == NULL) {
+        drmu_err(du, "%s: Alloc failure", __func__);
+        return NULL;
+    }
+
+    // Make sure decode has finished before we hand the buffer on
+    if ((va_rv = vaSyncSurface(dpy, surface)) != VA_STATUS_SUCCESS)
+        drmu_warn(du, "%s: vaSyncSurface failed: %s", __func__, vaErrorStr(va_rv));
+
+    // Composed layers gives us a single multi-plane layer which is what
+    // we need to make a single format fb
+    if ((va_rv = vaExportSurfaceHandle(dpy, surface,
+                                       VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                       VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS,
+                                       &vdesc)) != VA_STATUS_SUCCESS) {
+        drmu_err(du, "%s: vaExportSurfaceHandle failed: %s", __func__, vaErrorStr(va_rv));
+        // Contents undefined on failure - make sure we don't try to close anything
+        vdesc.num_objects = 0;
+        goto fail;
+    }
+
+    if (vdesc.num_objects < 1 || vdesc.num_objects > ARRAY_SIZE(vdesc.objects) || vdesc.num_objects > 4 ||
+        vdesc.num_layers != 1) {
+        drmu_err(du, "%s: Unsupported descriptor: objects=%u, layers=%u", __func__,
+                 vdesc.num_objects, vdesc.num_layers);
+        goto fail;
+    }
+    if (vdesc.layers[0].num_planes < 1 || vdesc.layers[0].num_planes > 4) {
+        drmu_err(du, "%s: Bad descriptor: planes=%u", __func__, vdesc.layers[0].num_planes);
+        goto fail;
+    }
+    for (i = 0; i != vdesc.layers[0].num_planes; ++i) {
+        if (vdesc.layers[0].object_index[i] >= vdesc.num_objects) {
+            drmu_err(du, "%s: Bad descriptor: bad object index %u", __func__, vdesc.layers[0].object_index[i]);
+            goto fail;
+        }
+    }
+
+    drmu_fb_int_fmt_size_set(dfb,
+                             vdesc.layers[0].drm_format,
+                             vdesc.width,
+                             vdesc.height,
+                             pic != NULL ? drmu_rect_vlc_pic_crop(pic) : drmu_rect_wh(vdesc.width, vdesc.height));
+
+    // Importing the fds gives us handles that hold the buffers so we can
+    // close the fds once that is done
+    for (i = 0; i != vdesc.num_objects; ++i) {
+        drmu_bo_t * bo = drmu_bo_new_fd(du, vdesc.objects[i].fd);
+        if (bo == NULL)
+            goto fail;
+        drmu_fb_int_bo_set(dfb, i, bo);
+    }
+
+    for (i = 0; i != vdesc.layers[0].num_planes; ++i) {
+        const unsigned int obj_idx = vdesc.layers[0].object_index[i];
+        drmu_fb_int_layer_mod_set(dfb, i, obj_idx,
+                                  vdesc.layers[0].pitch[i], vdesc.layers[0].offset[i],
+                                  vdesc.objects[obj_idx].drm_format_modifier);
+    }
+
+    vaapi_desc_close(&vdesc);
+    return dfb;
+
+fail:
+    vaapi_desc_close(&vdesc);
+    drmu_fb_int_free(dfb);
+    return NULL;
+}
+
+drmu_fb_t *
+drmu_fb_vlc_new_pic_vaapi_attach(drmu_env_t * const du, picture_t * const pic)
+{
+    drmu_fb_t * dfb;
+    fb_aux_pic_t * aux;
+
+    if (!vlc_vaapi_IsChromaOpaque(pic->format.i_chroma) || pic->context == NULL) {
+        drmu_err(du, "%s: Not a VAAPI pic", __func__);
+        return NULL;
+    }
+
+    if ((dfb = fb_vaapi_import(du, vlc_vaapi_PicGetDisplay(pic), vlc_vaapi_PicGetSurface(pic), pic)) == NULL)
+        return NULL;
+
+    // Set delete callback & hold this pic (and therefore the surface)
+    // Aux attached to dfb immediately so no fail cleanup required
+    if ((aux = calloc(1, sizeof(*aux))) == NULL) {
+        drmu_err(du, "%s: Aux alloc failure", __func__);
+        goto fail;
+    }
+    if ((aux->pic_ctx = pic->context->copy(pic->context)) == NULL) {
+        drmu_err(du, "%s: Context copy failure", __func__);
+        free(aux);
+        goto fail;
+    }
+    drmu_fb_int_on_delete_set(dfb, pic_fb_delete_cb, aux);
+
+    drmu_fb_vlc_pic_set_metadata(dfb, pic);
+
+    if (drmu_fb_int_make(dfb) != 0)
+        goto fail;
+    return dfb;
+
+fail:
+    drmu_fb_int_free(dfb);
+    return NULL;
+}
+
+drmu_fb_t *
+drmu_fb_vlc_new_vaapi_surface(drmu_env_t * const du, VADisplay dpy, const VASurfaceID surface)
+{
+    drmu_fb_t * const dfb = fb_vaapi_import(du, dpy, surface, NULL);
+
+    if (dfb == NULL)
+        return NULL;
+    if (drmu_fb_int_make(dfb) != 0) {
+        drmu_fb_int_free(dfb);
+        return NULL;
+    }
+    return dfb;
 }
 #endif
 
