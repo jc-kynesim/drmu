@@ -29,6 +29,7 @@
 
 #include "fb_dump_bmp.h"
 #include "plane16.h"
+#include "md5.h"
 #include "md5util.h"
 
 #define TRACE_ALL 0
@@ -614,8 +615,79 @@ alpha_test(drmu_atomic_t * const da, drmu_output_t * const dout,
 }
 
 static void
-planes_print_fmts(const char * const name, const unsigned int n1, const unsigned int n2,
-                  const uint32_t * fmts, const unsigned int fcnt)
+plane_fmts_md5(const drmu_plane_t * dp, uint8_t md5[16])
+{
+    uint32_t iter = 0;
+    uint32_t fmt;
+    uint64_t mod;
+    MD5_CTX ctx;
+
+    MD5Init(&ctx);
+
+    while (drmu_plane_format_iter(dp, &fmt, &mod, &iter)) {
+        MD5Update(&ctx, &fmt, sizeof(fmt));
+        MD5Update(&ctx, &mod, sizeof(mod));
+    }
+
+    MD5Final(md5, &ctx);
+}
+
+static void
+plane_fmts_mods_end(const unsigned int n_mods, const uint64_t first_mod)
+{
+    if (n_mods > 1)
+        printf("]");
+    else if (first_mod != 0)
+        printf(" [%#" PRIx64 "]", first_mod);
+    printf("\n");
+}
+
+static void
+plane_fmts_print(const char * const name, const unsigned int n1, const unsigned int n2,
+                  const drmu_plane_t * dp)
+{
+    unsigned int i = 0;
+    uint32_t iter = 0;
+    uint32_t fmt;
+    uint32_t prev_fmt = 0;
+    uint64_t mod;
+    uint64_t first_mod = 0;
+    unsigned int n_mods = 0;
+
+    if (n1 >= n2)
+        return;
+    printf("%s %d -> %d:\n", name, n1, n2 - 1);
+
+    // Iter returns all modifiers for a format consecutively
+    // Print of the 1st modifier is deferred so that it can be omitted if it
+    // is the only one and is linear (0)
+    while (drmu_plane_format_iter(dp, &fmt, &mod, &iter)) {
+        if (i == 0 || fmt != prev_fmt) {
+            const drmu_fmt_info_t * const fi = drmu_fmt_info_find_fmt(fmt);
+            if (i != 0)
+                plane_fmts_mods_end(n_mods, first_mod);
+            printf("%4d: %s (%s)", i, drmu_log_fourcc(fmt), drmu_fmt_info_name(fi));
+            prev_fmt = fmt;
+            first_mod = mod;
+            n_mods = 1;
+            ++i;
+        }
+        else {
+            if (n_mods++ == 1)
+                printf(" [%#" PRIx64, first_mod);
+            printf(", %#" PRIx64, mod);
+        }
+    }
+
+    if (i == 0)
+        printf("  None\n");
+    else
+        plane_fmts_mods_end(n_mods, first_mod);
+}
+
+static void
+fmts_print(const char * const name, const unsigned int n1, const unsigned int n2,
+                  const uint32_t * fmts, const unsigned int n)
 {
     unsigned int i;
 
@@ -623,15 +695,13 @@ planes_print_fmts(const char * const name, const unsigned int n1, const unsigned
         return;
     printf("%s %d -> %d:\n", name, n1, n2 - 1);
 
-    if (fcnt == 0) {
-        printf("  None\n");
-        return;
-    }
-
-    for (i = 0; i != fcnt; ++i) {
+    for (i = 0; i != n; ++i) {
         const drmu_fmt_info_t * const fi = drmu_fmt_info_find_fmt(fmts[i]);
         printf("%4d: %s (%s)\n", i, drmu_log_fourcc(fmts[i]), drmu_fmt_info_name(fi));
     }
+
+    if (i == 0)
+        printf("  None\n");
 }
 
 static void
@@ -639,26 +709,29 @@ list_fmts(drmu_env_t * const du)
 {
     unsigned int n = 0;
     drmu_plane_t * dp;
+    drmu_plane_t * prev_dp = NULL;
     drmu_conn_t * dc;
     const uint32_t * prev_fmts = NULL;
     unsigned int prev_fcnt = 0;
     unsigned int prev_n = 0;
+    uint8_t prev_md5[16];
 
     printf("Test: List formats\n");
 
     for (n = 0; (dp = drmu_env_plane_find_n(du, n)) != NULL; ++n) {
-        unsigned int fcnt = 0;
-        const uint32_t * fmts = drmu_plane_formats(dp, &fcnt);
+        uint8_t md5[16];
 
-        if (fcnt == prev_fcnt && memcmp(fmts, prev_fmts, sizeof(*fmts) * fcnt) == 0)
+        plane_fmts_md5(dp, md5);
+
+        if (memcmp(md5, prev_md5, sizeof(md5)) == 0)
             continue;
 
-        planes_print_fmts("Render: Planes", prev_n, n, prev_fmts, prev_fcnt);
-        prev_fmts = fmts;
-        prev_fcnt = fcnt;
+        plane_fmts_print("Render: Planes", prev_n, n, prev_dp);
+        memcpy(prev_md5, md5, sizeof(md5));
+        prev_dp = dp;
         prev_n = n;
     }
-    planes_print_fmts("Render: Planes", prev_n, n, prev_fmts, prev_fcnt);
+    plane_fmts_print("Render: Planes", prev_n, n, prev_dp);
 
     for (n = 0; (dc = drmu_env_conn_find_n(du, n)) != NULL; ++n) {
         unsigned int fcnt = 0;
@@ -667,12 +740,12 @@ list_fmts(drmu_env_t * const du)
         if (fcnt == prev_fcnt && memcmp(fmts, prev_fmts, sizeof(*fmts) * fcnt) == 0)
             continue;
 
-        planes_print_fmts("Writeback: Conns", prev_n, n, prev_fmts, prev_fcnt);
+        fmts_print("Writeback: Conns", prev_n, n, prev_fmts, prev_fcnt);
         prev_fmts = fmts;
         prev_fcnt = fcnt;
         prev_n = n;
     }
-    planes_print_fmts("Writeback: Conns", prev_n, n, prev_fmts, prev_fcnt);
+    fmts_print("Writeback: Conns", prev_n, n, prev_fmts, prev_fcnt);
 
 }
 
