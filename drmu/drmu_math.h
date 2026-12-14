@@ -142,6 +142,30 @@ drmu_rect_transpose(const drmu_rect_t a)
     };
 }
 
+#define DRMU_MAX(a, b) ((a) < (b) ? (b) : (a))
+#define DRMU_MIN(a, b) ((b) < (a) ? (b) : (a))
+
+// Intersect two rectangles
+// Return the empty rectangle if no intersection
+static inline drmu_rect_t
+drmu_rect_intersect(const drmu_rect_t a, const drmu_rect_t b)
+{
+    const int64_t x0 = DRMU_MAX((int64_t)a.x, (int64_t)b.x);
+    const int64_t y0 = DRMU_MAX((int64_t)a.y, (int64_t)b.y);
+    const int64_t x1 = DRMU_MIN((int64_t)a.x + a.w, (int64_t)b.x + b.w);
+    const int64_t y1 = DRMU_MIN((int64_t)a.y + a.h, (int64_t)b.y + b.h);
+
+    if (x1 <= x0 || y1 <= y0)
+        return drmu_rect_wh(0, 0);
+
+    return (drmu_rect_t){
+        .x = (int32_t)x0,
+        .y = (int32_t)y0,
+        .w = (uint32_t)(x1 - x0),
+        .h = (uint32_t)(y1 - y0)
+    };
+}
+
 #ifdef __cplusplus
 }
 #endif
