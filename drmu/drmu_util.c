@@ -341,6 +341,9 @@ drmu_memcpy_2d(void * const dst_p, const size_t dst_stride,
                const void * const src_p, const size_t src_stride,
                const size_t width, const size_t height)
 {
+    if (width == 0 || height == 0)
+        return;
+
     if (dst_stride == src_stride && dst_stride == width) {
         memcpy(dst_p, src_p, width * height);
     }
